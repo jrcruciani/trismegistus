@@ -4,11 +4,11 @@
 # only when `manifest_version >= 2`. Omitting `manifest_version` keeps `config_schema`,
 # `capabilities`, `requires_hermes`, and `provides_middleware` fully active with zero warnings.
 name: trismegistus
-version: "0.3.3"
+version: "0.3.4"
 requires_hermes: ">=0.23.0"
 author: Jorge Luis Revilla
 license: MIT
-description: "Precision & speed System-1 / System-2 cognitive router (Triage -> Modulation -> Call) with Microsoft-Decision-1.1, conformal calibration, closed-loop precision guard, multimodal & KV-cache awareness."
+description: "Precision & speed System-1 / System-2 cognitive router (Triage -> Modulation -> Call) with Microsoft-Decision-1.1, empirical risk-aware calibration, closed-loop precision guard, multimodal & KV-cache awareness."
 optional_env:
   - TRISMEGISTUS_FOUNDRY_API_KEY
   - TRISMEGISTUS_SECONDARY_API_KEY
@@ -136,8 +136,8 @@ config_schema:
   use_calibrated_thresholds:
     type: bool
     default: true
-    label: "Use Backend Conformal Calibration Profile"
-    description: "Automatically load backend-specific conformal thresholds from <HERMES_HOME>/plugin-data/trismegistus/calibration.json when present."
+    label: "Use Backend Calibration Profile"
+    description: "Automatically load backend-specific empirical risk-aware thresholds from <HERMES_HOME>/plugin-data/trismegistus/calibration.json when present."
   closed_loop_enabled:
     type: bool
     default: true

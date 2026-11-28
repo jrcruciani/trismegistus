@@ -4,7 +4,7 @@
   "backend": "offline_wire_harness",
   "mode_enforced": "shadow",
   "shadow_mutations_detected": 0,
-  "dataset": "/root/.hermes/profiles/prometeo/cache/scratch/trismegistus/benchmarks/heldout_300.jsonl",
+  "dataset": "benchmarks/heldout_300.jsonl",
   "independent_turns_evaluated": 300,
   "overall_effective_accuracy": 0.9667,
   "precision_by_regime": {

@@ -266,10 +266,11 @@ class ProviderAdapter:
     ) -> tuple[dict[str, Any], str | None]:
         """Safe passthrough: only adjust an already-present reasoning field when the model is unchanged."""
         updated = dict(request)
+        supported = self.supported_efforts(effective_model, api_mode=api_mode) or EFFORTS_O_SERIES
         if api_mode == "codex_responses":
             existing_reasoning = updated.get("reasoning")
             if isinstance(existing_reasoning, dict) and "effort" in existing_reasoning:
-                clamped = clamp_effort(effort, EFFORTS_O_SERIES)
+                clamped = clamp_effort(effort, supported)
                 if clamped:
                     base_reasoning = dict(existing_reasoning)
                     base_reasoning["effort"] = clamped
@@ -281,7 +282,7 @@ class ProviderAdapter:
             and "reasoning_effort" in updated
             and effective_model == request.get("model")
         ):
-            clamped = clamp_effort(effort, EFFORTS_O_SERIES)
+            clamped = clamp_effort(effort, supported)
             if clamped:
                 updated["reasoning_effort"] = clamped
                 return updated, clamped
@@ -480,11 +481,54 @@ class OpenAIAdapter(ProviderAdapter):
 
     def supported_efforts(self, model_id: str | None, api_mode: str = "") -> tuple[str, ...]:
         norm = str(model_id or "").strip().lower()
-        if norm.startswith(("o1", "o3", "o4")):
+        bare = norm.split("/", 1)[-1] if "/" in norm else norm
+        if bare.startswith(("o1", "o3", "o4")):
             return EFFORTS_O_SERIES
-        if norm.startswith(("gpt-5", "gpt-6")):
+        if bare.startswith(("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol")):
+            return EFFORTS_GPT6_NO_DISABLE
+        if bare.startswith(("gpt-6", "gpt-5.6")):
+            return EFFORTS_CODEX_GPT56_PLUS if api_mode == "codex_responses" else EFFORTS_CHAT_GPT5
+        if bare.startswith("gpt-5"):
             return EFFORTS_CODEX_LEGACY if api_mode == "codex_responses" else EFFORTS_CHAT_GPT5
         return super().supported_efforts(model_id, api_mode=api_mode)
+
+    def apply_effort(
+        self,
+        request: dict[str, Any],
+        *,
+        effort: str,
+        effective_model: str,
+        api_mode: str,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Apply model-aware effort on known OpenAI reasoning models; safe passthrough on custom deployments."""
+        supported = self.supported_efforts(effective_model, api_mode=api_mode)
+        if not supported:
+            return super().apply_effort(
+                request,
+                effort=effort,
+                effective_model=effective_model,
+                api_mode=api_mode,
+            )
+
+        clamped = clamp_effort(effort, supported)
+        updated = dict(request)
+        if not clamped:
+            return updated, None
+
+        if api_mode == "codex_responses":
+            existing_reasoning = updated.get("reasoning")
+            base_reasoning = dict(existing_reasoning) if isinstance(existing_reasoning, dict) else {}
+            base_reasoning["effort"] = clamped
+            base_reasoning.setdefault("summary", "auto")
+            updated["reasoning"] = base_reasoning
+            updated.pop("reasoning_effort", None)
+            return updated, clamped
+
+        if api_mode == "chat_completions":
+            updated["reasoning_effort"] = clamped
+            return updated, clamped
+
+        return updated, None
 
 
 class GeminiAdapter(ProviderAdapter):

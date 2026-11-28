@@ -891,3 +891,218 @@ def test_v033_rounding_boundary_margin_full_precision_and_active_closed_loop_win
     ctx_active.tools["trismegistus_escalate"]["handler"]({"reason": "Needed deeper pass"}, session_id="act_1")
     s1_act_after, f_act_after = pkg.ledger.recent_closed_loop_window("hermes_aux", limit=50, active_modes_only=True)
     assert s1_act_after == 1 and f_act_after == 1
+
+
+def test_v034_multimodal_failover_sanitization_and_openai_adapter_efforts(pkg):
+    """Regression tests for v0.3.4: text-only fallback strips image base64 + enforces blind guard, and OpenAIAdapter honors supported_efforts."""
+    from test_pipeline import _StubPluginContext
+    import unittest.mock
+
+    # 1. Multimodal primary (foundry_systemone) failing over to text-only fallback (hermes_aux):
+    #    - MUST strip `attachments` (no base64 blob dumped into text prompt)
+    #    - MUST report `supports_multimodal=False` and enforce blind-guard veto (System 2, trap_blocked=True)
+    captured_aux_inputs: list[str] = []
+
+    class _CapturingAuxCtx(_StubPluginContext):
+        def __init__(self, config):
+            super().__init__(config=config, scripted_decisions=[])
+            outer = self
+
+            class _CapLLM:
+                def complete_structured(self, *, input, **kwargs):
+                    del kwargs
+                    captured_aux_inputs.append(str(input[0]["text"]))
+                    return type(
+                        "_Res",
+                        (),
+                        {
+                            "model": "aux-text-only",
+                            "parsed": {
+                                "tier": {"choice": "system1", "confidence": 0.98},
+                                "effort": {"score": 0.2, "confidence": 0.95},
+                                "trap_risk": {"noul": 0.04},
+                                "needs_plan": {"noul": 0.05},
+                            },
+                            "usage": None,
+                        },
+                    )()
+
+            outer.llm = _CapLLM()
+
+    class _Always429Opener:
+        def open(self, req, timeout=None):
+            del timeout
+            hdrs = email.message.Message()
+            hdrs["retry-after-ms"] = "9000"
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=429,
+                msg="RateLimitReached",
+                hdrs=hdrs,
+                fp=io.BytesIO(b'{"error":"RateLimitReached"}'),
+            )
+
+    b64_marker = "data:image/png;base64," + ("A" * 4096)
+    mm_msg = [
+        {"type": "text", "text": "Fix this error"},
+        {"type": "image_url", "image_url": {"url": b64_marker}},
+    ]
+    ctx_fo = _CapturingAuxCtx(
+        config={
+            "mode": "effort_only",
+            "backend": "foundry_systemone",
+            "fallback_backend": "hermes_aux",
+            "foundry_endpoint": "https://primary.services.ai.azure.com",
+            "max_retry_wait_seconds": 0.1,
+            "triage_cache_ttl_seconds": 0.0,
+            "fast_path_enabled": False,
+            "multimodal_triage_enabled": True,
+        }
+    )
+    with unittest.mock.patch.object(pkg.backends, "read_secret", return_value="placeholder-key"):
+        v_fo = pkg.triage.run_turn_triage(
+            ctx_fo,
+            session_id="ses_mm_fo",
+            user_message=mm_msg,
+            model="gpt-5.4",
+            opener_factory=lambda _h: _Always429Opener(),
+        )
+    assert v_fo.failover_used is True
+    assert v_fo.backend == "hermes_aux"
+    assert len(captured_aux_inputs) == 1
+    assert "data:image/png;base64," not in captured_aux_inputs[0]
+    assert '"attachments"' not in captured_aux_inputs[0]
+    # Blind guard MUST veto System-1 downgrade because responding fallback cannot inspect images
+    assert v_fo.effective_tier == "system2"
+    assert v_fo.trap_blocked is True
+
+    # 2. LocalLogitsBackend also strips attachments defensively when invoked directly
+    seen_logits_bodies: list[str] = []
+
+    class _LogitsOpener:
+        def open(self, req, timeout=None):
+            del timeout
+            seen_logits_bodies.append(req.data.decode("utf-8"))
+            return _FakeHttpResp(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "Y"},
+                            "logprobs": {"content": [{"token": "Y", "logprob": -0.05, "top_logprobs": [{"token": "Y", "logprob": -0.05}, {"token": "N", "logprob": -3.0}]}]},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20},
+                }
+            )
+
+    local = pkg.backends.LocalLogitsBackend(
+        url="http://127.0.0.1:8080/v1",
+        model="gemma-4-26b-a4b",
+        opener_factory=lambda _h: _LogitsOpener(),
+    )
+    local_res = local.decide(
+        {"user_message": "Look at screenshot", "attachments": [{"type": "image_url", "image_url": {"url": b64_marker}}]},
+        {"trap_risk": pkg.triage.TURN_QUESTIONS["trap_risk"]},
+    )
+    assert local_res.ok and local_res.supports_multimodal is False
+    assert seen_logits_bodies and "data:image/png;base64," not in seen_logits_bodies[0]
+
+    # 3. Same-model multimodal secondary failover preserves attachments and `supports_multimodal=True`
+    seen_sec_bodies: list[dict] = []
+
+    class _SecondaryMmOpener:
+        def open(self, req, timeout=None):
+            del timeout
+            if "azure.com" in req.full_url:
+                hdrs = email.message.Message()
+                hdrs["retry-after-ms"] = "9000"
+                raise urllib.error.HTTPError(
+                    url=req.full_url,
+                    code=429,
+                    msg="RateLimitReached",
+                    hdrs=hdrs,
+                    fp=io.BytesIO(b'{"error":"RateLimitReached"}'),
+                )
+            seen_sec_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResp(
+                {
+                    "model": "microsoft/microsoft-decision-1.1",
+                    "answers": {
+                        "tier": {"type": "choice", "choice": "system1", "confidence": 0.96, "probabilities": {"system1": 0.96, "system2": 0.04}},
+                        "effort": {"type": "score", "score": 0.4, "confidence": 0.92},
+                        "trap_risk": {"type": "noul", "noul": 0.05},
+                        "needs_plan": {"type": "noul", "noul": 0.04},
+                    },
+                    "usage": {"input_tokens": 120, "output_tokens": 0},
+                }
+            )
+
+    ctx_sec_mm = _StubPluginContext(
+        config={
+            "mode": "effort_only",
+            "backend": "foundry_systemone",
+            "foundry_endpoint": "https://primary.services.ai.azure.com",
+            "secondary_systemone_endpoint": "openrouter",
+            "max_retry_wait_seconds": 0.1,
+            "triage_cache_ttl_seconds": 0.0,
+            "fast_path_enabled": False,
+            "multimodal_triage_enabled": True,
+        }
+    )
+    with unittest.mock.patch.object(pkg.backends, "read_secret", return_value="placeholder-key"):
+        v_sec_mm = pkg.triage.run_turn_triage(
+            ctx_sec_mm,
+            session_id="ses_sec_mm",
+            user_message=mm_msg,
+            model="gpt-5.4",
+            opener_factory=lambda _h: _SecondaryMmOpener(),
+        )
+    assert v_sec_mm.failover_used is True
+    assert v_sec_mm.effective_tier == "system1"
+    assert v_sec_mm.trap_blocked is False
+    assert seen_sec_bodies and seen_sec_bodies[0]["state"]["attachments"][0]["image_url"]["url"] == b64_marker
+
+    # 4. OpenAIAdapter honors its own `supported_efforts()` (`xhigh` on Responses, `minimal` on Chat Completions)
+    apply_eff = pkg.copilot_lanes.apply_effort_to_request
+    oai_resp_req = {"model": "gpt-5.4", "input": []}
+    out_oai_xh, eff_oai_xh = apply_eff(
+        oai_resp_req,
+        effort="xhigh",
+        effective_model="gpt-5.4",
+        provider="openai",
+        api_mode="codex_responses",
+    )
+    assert eff_oai_xh == "xhigh"
+    assert out_oai_xh["reasoning"] == {"effort": "xhigh", "summary": "auto"}
+
+    out_oai_min_resp, eff_oai_min_resp = apply_eff(
+        oai_resp_req,
+        effort="minimal",
+        effective_model="gpt-5.4",
+        provider="openai",
+        api_mode="codex_responses",
+    )
+    assert eff_oai_min_resp == "low"
+    assert out_oai_min_resp["reasoning"]["effort"] == "low"
+
+    out_oai_chat_min, eff_oai_chat_min = apply_eff(
+        {"model": "gpt-5-mini", "messages": []},
+        effort="minimal",
+        effective_model="gpt-5-mini",
+        provider="openai",
+        api_mode="chat_completions",
+    )
+    assert eff_oai_chat_min == "minimal"
+    assert out_oai_chat_min["reasoning_effort"] == "minimal"
+
+    # Custom Azure deployment name with no reasoning field stays untouched (no blind injection)
+    custom_az = {"model": "corp-custom-chat", "messages": []}
+    out_custom_az, eff_custom_az = apply_eff(
+        custom_az,
+        effort="high",
+        effective_model="corp-custom-chat",
+        provider="azure",
+        api_mode="chat_completions",
+    )
+    assert out_custom_az == custom_az
+    assert eff_custom_az is None

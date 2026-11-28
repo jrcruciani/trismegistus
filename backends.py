@@ -152,6 +152,13 @@ def normalize_chat_completions_url(endpoint: str) -> str:
     return f"{raw}/v1/chat/completions"
 
 
+def _strip_multimodal_attachments(state: Any) -> Any:
+    """Drop image/URL attachments before serializing state to a text-only decision backend."""
+    if isinstance(state, dict) and "attachments" in state:
+        return {k: v for k, v in state.items() if k != "attachments"}
+    return state
+
+
 def parse_systemone_payload(
     payload: Any,
     questions: Mapping[str, DecisionQuestion],
@@ -159,6 +166,7 @@ def parse_systemone_payload(
     backend_name: str,
     fallback_model: str,
     latency_ms: float,
+    supports_multimodal: bool = True,
 ) -> DecisionBatchResult:
     """Parse a `/v1/systemone` JSON response into calibrated `DecisionAnswer` objects."""
     if not isinstance(payload, dict):
@@ -168,6 +176,7 @@ def parse_systemone_payload(
             answers={},
             latency_ms=latency_ms,
             error="SystemOne response was not a JSON object",
+            supports_multimodal=supports_multimodal,
         )
     raw_answers = payload.get("answers")
     if not isinstance(raw_answers, dict):
@@ -177,6 +186,7 @@ def parse_systemone_payload(
             answers={},
             latency_ms=latency_ms,
             error="SystemOne response missing 'answers' object",
+            supports_multimodal=supports_multimodal,
         )
 
     parsed_answers: dict[str, DecisionAnswer] = {}
@@ -253,6 +263,7 @@ def parse_systemone_payload(
             input_tokens=in_tok,
             output_tokens=out_tok,
             error="No valid answers parsed from SystemOne response",
+            supports_multimodal=supports_multimodal,
         )
 
     return DecisionBatchResult(
@@ -262,6 +273,7 @@ def parse_systemone_payload(
         latency_ms=latency_ms,
         input_tokens=in_tok,
         output_tokens=out_tok,
+        supports_multimodal=supports_multimodal,
     )
 
 
@@ -458,6 +470,7 @@ class SystemOneHttpBackend:
                     backend_name=self.backend_name,
                     fallback_model=self.model,
                     latency_ms=elapsed_ms,
+                    supports_multimodal=self.supports_multimodal,
                 )
                 _cache_put(ckey, parsed, self.cache_ttl)
                 return parsed
@@ -704,7 +717,8 @@ class LocalLogitsBackend:
     ) -> DecisionBatchResult:
         started = time.perf_counter()
         deadline = started + self.timeout
-        state_json = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        safe_state = _strip_multimodal_attachments(state)
+        state_json = safe_state if isinstance(safe_state, str) else json.dumps(safe_state, ensure_ascii=False)
         answers: dict[str, DecisionAnswer] = {}
         total_in = 0
         last_err: str | None = None
@@ -812,7 +826,8 @@ class HermesAuxBackend:
                 instructions_lines.append(f"- {name} (score 0..{max_idx}): {q.instructions} ({levels})")
 
         schema = {"type": "object", "properties": props, "required": required}
-        state_text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        safe_state = _strip_multimodal_attachments(state)
+        state_text = safe_state if isinstance(safe_state, str) else json.dumps(safe_state, ensure_ascii=False)
         try:
             res = self.ctx.llm.complete_structured(
                 instructions="\n".join(instructions_lines),
@@ -833,6 +848,7 @@ class HermesAuxBackend:
                 answers={},
                 latency_ms=elapsed_ms,
                 error=str(exc),
+                supports_multimodal=False,
             )
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -844,6 +860,7 @@ class HermesAuxBackend:
                 answers={},
                 latency_ms=elapsed_ms,
                 error="Structured output returned None",
+                supports_multimodal=False,
             )
 
         wrapped_payload = {
@@ -864,6 +881,7 @@ class HermesAuxBackend:
             backend_name="hermes_aux",
             fallback_model="trismegistus_decider",
             latency_ms=elapsed_ms,
+            supports_multimodal=False,
         )
 
 
@@ -887,7 +905,12 @@ class FallbackDecisionBackend:
         res = self.primary.decide(state, questions)
         if res.ok:
             return res
-        fb_res = self.fallback.decide(state, questions)
+        fb_state = (
+            state
+            if bool(getattr(self.fallback, "supports_multimodal", False))
+            else _strip_multimodal_attachments(state)
+        )
+        fb_res = self.fallback.decide(fb_state, questions)
         if fb_res.ok:
             return replace(fb_res, failover_used=True)
         return res

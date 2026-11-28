@@ -1,4 +1,4 @@
-# Trismegistus (`v0.3.3`)
+# Trismegistus (`v0.3.4`)
 
 **Precision & speed System-1 / System-2 cognitive router for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** (`Triage → Modulation → Call`).
 
@@ -8,7 +8,7 @@
 >
 > For provider-neutral planning, safe rollout guidance, and multi-provider delegation routes, see [Recommendations for Other Providers](docs/other-providers.md).
 
-The reference configuration pairs **Microsoft-Decision-1.1 on Microsoft Foundry** (`0` output tokens, warm TLS Keep-Alive, multimodal + 32K context) with deliberative **frontier models on GitHub Copilot**, backed by split-conformal threshold calibration, closed-loop false-S1 hardening, and measured KV-cache telemetry.
+The reference configuration pairs **Microsoft-Decision-1.1 on Microsoft Foundry** (`0` output tokens, warm TLS Keep-Alive, multimodal + 32K context) with deliberative **frontier models on GitHub Copilot**, backed by empirical risk-aware threshold calibration, closed-loop false-S1 hardening, and measured KV-cache telemetry.
 
 ---
 
@@ -24,13 +24,13 @@ pre_llm_call / pre_tool_call                         llm_request middleware     
 • Head+Tail (60/40, 4k chars) + multimodal signals   • Precision-first Step Pacing:       • Closed-Loop Telemetry (ledger.db):
 • Warm TLS 1.3 Keep-Alive + same-model failover        - Paces early small reads (<=2)      cache_read_tokens, cache_hit_rate,
   Foundry -> OpenRouter / Vercel (Decision-1.1)        - Restores xhigh BEFORE synthesis    reasoning_tokens, false_s1_* signals
-• Split-conformal thresholds + closed-loop guard       - Keeps Claude effort steady to    • Multi-provider Specialty Delegation:
+• Empirical 2D thresholds + closed-loop guard          - Keeps Claude effort steady to    • Multi-provider Specialty Delegation:
   per backend (never loosens precision floor)            preserve cache breakpoints         fast_scout / deep_code / arch / long_ctx
 ```
 
 ---
 
-## Key Capabilities & Resilience (`v0.3.3`)
+## Key Capabilities & Resilience (`v0.3.4`)
 
 1. **Zero-Generation Multimodal Triage + Same-Model Failover (`backends.py` / `triage.py`)**:
    - `Microsoft-Decision-1.1` evaluates **four orthogonal questions in a single forward pass** (`tier`, `effort`, `trap_risk`, `needs_plan`) with `0` generated tokens (`$0.042 / 1M` input tokens).
@@ -70,7 +70,7 @@ hermes config set plugins.entries.trismegistus.settings.foundry_endpoint "https:
 hermes config set plugins.entries.trismegistus.settings.foundry_deployment "microsoft-decision-1.1"
 hermes config set plugins.entries.trismegistus.settings.mode shadow
 
-# Run the 300-turn held-out shadow benchmark (~$0.007 total on Foundry) and generate conformal thresholds
+# Run the 300-turn held-out shadow benchmark (~$0.007 total on Foundry) and generate calibrated thresholds
 python3 benchmarks/run_heldout.py --backend foundry_systemone --pacing-ms 550 --calibrate --target-alpha 0.02 --apply-calibration --output benchmarks/results/foundry_heldout_300.json
 ```
 
@@ -111,7 +111,7 @@ Measured live on `benchmarks/heldout_300.jsonl` (`300/300` OK, `0` errors, `Glob
 - `/trismegistus status` — Active mode, backend/failover status, turn-deduplicated S1 / S2 / Fast-path / Trap-guarded counts, p50/p95 triage latency, KV-cache hit rate, reasoning tokens, error rate, and false-S1 signals.
 - `/trismegistus stats` / `/trismegistus last` — Recent unique turns with step counts, `step_paced`/`wire_guard`/`fast_path` flags, outcome tags, confidence, `trap_risk`, triage latency (ms), and applied model/effort.
 - `/trismegistus outcomes` — Closed-loop false-S1 signal breakdown (`false_s1_err_streak`, `false_s1_escalated`, `false_s1_verify_failed`).
-- `/trismegistus calibrate` — Inspect the active backend's saved split-conformal calibration profile.
+- `/trismegistus calibrate` — Inspect the active backend's saved empirical risk-aware calibration profile.
 - `/trismegistus mode <shadow|effort_only|tier_and_effort>` — Switch operating mode live.
 - `/trismegistus escalate` — Arm the next turn for System 2 (`xhigh` effort).
 - Tool `trismegistus_decide` — Query `Microsoft-Decision-1.1` (or local backend) directly with `noul`, `choice`, or `score` questions.
@@ -121,9 +121,9 @@ Measured live on `benchmarks/heldout_300.jsonl` (`300/300` OK, `0` errors, `Glob
 
 ## Privacy & Security Disclosure (Hermes Plugin Catalog Rule 13)
 
-- **Network calls**: When `backend` is `foundry_systemone` (and `TRISMEGISTUS_FOUNDRY_API_KEY` + `foundry_endpoint` are configured), Trismegistus sends a force-redacted head+tail excerpt of the current user turn (`max_excerpt_chars`, default 4,000 chars) and optional bounded image attachments (when `multimodal_triage_enabled` is true) over a verified TLS 1.3 connection (`KeepAliveHttpPool`, no cross-origin redirect forwarding) to `<foundry_endpoint>/providers/microsoft/v1/systemone` once per user turn (`shadow` mode included) — or, on failover when `secondary_systemone_endpoint` is explicitly configured, to that secondary `Microsoft-Decision-1.1` endpoint (OpenRouter, Vercel AI Gateway, or secondary Foundry) — plus redacted tool arguments / changed file paths when `tool_gate_enabled` or `verify_gate_enabled` run in active modes. With `local_systemone` or `local_logits`, requests go only to your configured `local_endpoint`. With `hermes_aux`, calls route through Hermes's host-owned `ctx.llm` on `auxiliary.trismegistus_decider`.
+- **Network calls**: When `backend` is `foundry_systemone` (and `TRISMEGISTUS_FOUNDRY_API_KEY` + `foundry_endpoint` are configured), Trismegistus sends a force-redacted head+tail excerpt of the current user turn (`max_excerpt_chars`, default 4,000 chars), an 800-char redacted recent-turn conversation digest (`recent_turns`, up to 6 non-system messages), and bounded image attachments (enabled by default via `multimodal_triage_enabled: true`; up to 4 HTTPS URLs or `<=250 KB` data URLs, stripped automatically on failover to text-only backends) over a verified TLS 1.3 connection (`KeepAliveHttpPool`, no cross-origin redirect forwarding) to `<foundry_endpoint>/providers/microsoft/v1/systemone` once per user turn (`shadow` mode included) — or, on failover when `secondary_systemone_endpoint` is explicitly configured, to that secondary `Microsoft-Decision-1.1` endpoint (OpenRouter, Vercel AI Gateway, or secondary Foundry) — plus redacted tool arguments / changed file paths when `tool_gate_enabled` or `verify_gate_enabled` run in active modes. With `local_systemone` or `local_logits`, requests go only to your configured `local_endpoint`. With `hermes_aux`, calls route through Hermes's host-owned `ctx.llm` on `auxiliary.trismegistus_decider`.
 - **Secret handling**: Secrets (`TRISMEGISTUS_FOUNDRY_API_KEY`, `TRISMEGISTUS_SECONDARY_API_KEY`, `TRISMEGISTUS_LOCAL_API_KEY`) are read exclusively via Hermes's public `agent.secret_scope.get_secret` API (per request and on `401` retry), never from raw credential files or internal scope-mutation helpers, and all outbound text is scrubbed with `agent.redact.redact_sensitive_text(..., force=True)`.
-- **Local storage**: Writes non-message telemetry metrics (timestamps, `turn_id`, `step_index`, tier, effort, confidence, `trap_risk`, latencies, token/cache counters, model IDs — never prompt text) to `<HERMES_HOME>/plugin-data/trismegistus/ledger.db` and optional per-backend conformal threshold profiles to `<HERMES_HOME>/plugin-data/trismegistus/calibration.json`.
+- **Local storage**: Writes non-message telemetry metrics (timestamps, `turn_id`, `step_index`, tier, effort, confidence, `trap_risk`, latencies, token/cache counters, model IDs — never prompt text) to `<HERMES_HOME>/plugin-data/trismegistus/ledger.db` and optional per-backend calibrated threshold profiles to `<HERMES_HOME>/plugin-data/trismegistus/calibration.json`.
 - **No core overrides**: Uses only documented Hermes public plugin APIs; compatible with `plugins.isolation: host`.
 
 ---
