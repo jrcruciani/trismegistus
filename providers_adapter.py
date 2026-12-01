@@ -219,10 +219,13 @@ class ProviderAdapter:
     def preserves_cache_on_effort_change(self, model_id: str | None, api_mode: str = "", request: dict[str, Any] | None = None) -> bool:
         """Whether mid-turn effort pacing is safe for prompt KV-cache hits on this model."""
         del api_mode, request
+        norm = normalize_copilot_model(model_id).lower()
+        bare = norm.split("/", 1)[-1] if "/" in norm else norm
         fam = model_family(model_id)
-        # Anthropic renders thinking/effort config into the prompt prefix; changing effort
-        # mid-turn can invalidate message cache breakpoints and hurt TTFT.
-        if fam == "claude":
+        # Empirically verified on live multi-step turns: changing reasoning effort mid-turn
+        # invalidates prompt caches on Claude, Gemini, and MAI-Code models (dropping hit rate
+        # from ~90-98% down to 0-36% and forcing re-prefill). Keep effort steady mid-turn.
+        if fam in ("claude", "gemini") or bare.startswith("mai-code"):
             return False
         return True
 

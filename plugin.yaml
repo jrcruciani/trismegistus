@@ -121,8 +121,8 @@ config_schema:
   step_pacing_protect_claude_cache:
     type: bool
     default: true
-    label: "Protect Claude Prompt Cache on Step Pacing"
-    description: "Keep reasoning effort steady mid-turn on Claude models so thinking/effort prefix rendering never invalidates prompt cache breakpoints."
+    label: "Protect Prompt Cache on Step Pacing"
+    description: "Keep reasoning effort steady mid-turn on cache-sensitive models (Claude, Gemini, MAI-Code) so effort switches never invalidate prompt cache breakpoints."
   fast_path_enabled:
     type: bool
     default: true

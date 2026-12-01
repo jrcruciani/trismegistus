@@ -1106,3 +1106,149 @@ def test_v034_multimodal_failover_sanitization_and_openai_adapter_efforts(pkg):
     )
     assert out_custom_az == custom_az
     assert eff_custom_az is None
+
+
+def test_v034_step_pacing_protects_gemini_and_mai_code_prompt_cache(pkg):
+    """Gemini and MAI-Code must keep effort steady mid-turn when prompt-cache protection is enabled."""
+    from test_pipeline import _StubPluginContext
+
+    ctx = _StubPluginContext(
+        config={
+            "mode": "effort_only",
+            "backend": "hermes_aux",
+            "step_pacing_enabled": True,
+            "step_pacing_max_reads": 2,
+            "step_pacing_protect_claude_cache": True,
+        },
+        scripted_decisions=[
+            {
+                "tier": {"choice": "system2", "confidence": 0.97},
+                "effort": {"score": 3.2, "confidence": 0.95},
+                "trap_risk": {"noul": 0.70},
+                "needs_plan": {"noul": 0.85},
+            },
+            {
+                "tier": {"choice": "system2", "confidence": 0.97},
+                "effort": {"score": 3.2, "confidence": 0.95},
+                "trap_risk": {"noul": 0.70},
+                "needs_plan": {"noul": 0.85},
+            },
+        ],
+    )
+    pkg.register(ctx)
+
+    # 1. Gemini: no mid-turn downgrade from high -> low after a read_file step
+    ctx.hooks["pre_llm_call"](
+        session_id="ses_gem_cache",
+        user_message="Trace multi-file authentication flow",
+        conversation_history=[],
+        model="gemini-4-neon",
+    )
+    ctx.hooks["post_tool_call"](tool_name="read_file", result="1|def auth(): pass", status="ok", session_id="ses_gem_cache")
+    c_gem = ctx.middleware["llm_request"](
+        request={"model": "gemini-4-neon", "messages": []},
+        session_id="ses_gem_cache",
+        provider="copilot",
+        model="gemini-4-neon",
+        api_mode="chat_completions",
+        api_call_count=2,
+    )
+    assert c_gem["request"]["reasoning_effort"] == "high"
+    assert "step_paced" not in c_gem["reason"]
+
+    # 2. MAI-Code: no mid-turn downgrade from xhigh -> medium after a read_file step
+    ctx.hooks["pre_llm_call"](
+        session_id="ses_mai_cache",
+        user_message="Trace multi-file authentication flow",
+        conversation_history=[],
+        model="mai-code-2",
+    )
+    ctx.hooks["post_tool_call"](tool_name="read_file", result="1|def auth(): pass", status="ok", session_id="ses_mai_cache")
+    c_mai = ctx.middleware["llm_request"](
+        request={"model": "mai-code-2", "input": []},
+        session_id="ses_mai_cache",
+        provider="copilot",
+        model="mai-code-2",
+        api_mode="codex_responses",
+        api_call_count=2,
+    )
+    assert c_mai["request"]["reasoning"]["effort"] == "xhigh"
+    assert "step_paced" not in c_mai["reason"]
+
+
+def test_v034_external_web_lookup_errors_never_poison_err_streak_or_closed_loop(pkg):
+    """DDGS empty-search / search-only web_extract failures must NOT trigger false_s1_err_streak."""
+    from test_pipeline import _StubPluginContext
+
+    ctx = _StubPluginContext(
+        config={
+            "mode": "effort_only",
+            "backend": "hermes_aux",
+            "escalate_after_errors": 2,
+        },
+        scripted_decisions=[
+            {
+                "tier": {"choice": "system1", "confidence": 0.99},
+                "effort": {"score": 0.4, "confidence": 0.98},
+                "trap_risk": {"noul": 0.05},
+                "needs_plan": {"noul": 0.05},
+            }
+        ],
+    )
+    pkg.register(ctx)
+    ctx.hooks["pre_llm_call"](
+        session_id="ses_web_err",
+        user_message="What is the current minimum wage in Austria vs Spain?",
+        conversation_history=[],
+        model="mai-code-2",
+    )
+    # Two consecutive external web lookup failures with status="error"
+    ctx.hooks["post_tool_call"](
+        tool_name="web_search",
+        result='{"success": false, "error": "DuckDuckGo search failed: DDGSException: No results found."}',
+        status="error",
+        session_id="ses_web_err",
+    )
+    ctx.hooks["post_tool_call"](
+        tool_name="web_extract",
+        result='{"success": false, "error": "DuckDuckGo (ddgs) is a search-only backend and cannot extract URL content."}',
+        status="error",
+        session_id="ses_web_err",
+    )
+    assert ctx.state.get("err_streak:ses_web_err") == 0
+
+    c_next = ctx.middleware["llm_request"](
+        request={"model": "mai-code-2", "input": []},
+        session_id="ses_web_err",
+        provider="copilot",
+        model="mai-code-2",
+        api_mode="codex_responses",
+        api_call_count=2,
+    )
+    assert "err_streak->s2" not in c_next["reason"]
+    assert "tier=system1" in c_next["reason"]
+
+    # Real mutating/execution tool errors MUST still increment err_streak and escalate to S2
+    ctx.hooks["post_tool_call"](
+        tool_name="terminal",
+        result='{"exit_code": 1, "output": "AssertionError"}',
+        status="error",
+        session_id="ses_web_err",
+    )
+    ctx.hooks["post_tool_call"](
+        tool_name="patch",
+        result='{"success": false, "error": "old_string not found"}',
+        status="error",
+        session_id="ses_web_err",
+    )
+    assert ctx.state.get("err_streak:ses_web_err") == 2
+    c_esc = ctx.middleware["llm_request"](
+        request={"model": "mai-code-2", "input": []},
+        session_id="ses_web_err",
+        provider="copilot",
+        model="mai-code-2",
+        api_mode="codex_responses",
+        api_call_count=3,
+    )
+    assert "err_streak->s2" in c_esc["reason"]
+    assert "tier=system2" in c_esc["reason"]
