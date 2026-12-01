@@ -59,45 +59,10 @@ def redact_text(text: str) -> str:
         return out
 
 
-def read_secret(env_name: str, *, refresh: bool = False) -> str:
-    """Read a plugin secret through Hermes's supported profile-scoped resolvers.
-
-    - Under multiplexed / routed profiles (`serves_routed_profile() == True`), reads strictly
-      through `agent.secret_scope.get_secret` (refreshing the bound profile scope first when
-      `refresh=True`).
-    - Under single-profile CLI/TUI sessions (`serves_routed_profile() == False`), prefers
-      `hermes_cli.config.get_env_value_prefer_dotenv` so rotated tokens written to `<HERMES_HOME>/.env`
-      beat stale `os.environ` values inherited at process startup (while still honoring `op://`
-      external secret sources).
-    """
+def read_secret(env_name: str) -> str:
+    """Read a plugin secret strictly through Hermes's public `agent.secret_scope.get_secret` API."""
     try:
-        from agent.secret_scope import (
-            get_secret,
-            invalidate_env_file_cache,
-            refresh_installed_secret_scope,
-            serves_routed_profile,
-        )
-
-        if refresh:
-            invalidate_env_file_cache()
-            try:
-                from hermes_constants import get_hermes_home
-
-                refresh_installed_secret_scope(get_hermes_home())
-            except Exception:
-                pass
-
-        if serves_routed_profile():
-            return str(get_secret(env_name) or "").strip()
-
-        try:
-            from hermes_cli.config import get_env_value_prefer_dotenv
-
-            preferred = get_env_value_prefer_dotenv(env_name)
-            if preferred is not None and str(preferred).strip():
-                return str(preferred).strip()
-        except Exception:
-            pass
+        from agent.secret_scope import get_secret
 
         return str(get_secret(env_name) or "").strip()
     except ImportError:

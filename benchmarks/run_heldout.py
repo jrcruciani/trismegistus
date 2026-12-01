@@ -256,7 +256,7 @@ def preflight_backend(pkg: Any, backend: str, settings: dict[str, Any]) -> tuple
 
     if backend == "foundry_systemone":
         endpoint = str(settings.get("foundry_endpoint") or "").strip()
-        secret = pkg.compat.read_secret("TRISMEGISTUS_FOUNDRY_API_KEY", refresh=True)
+        secret = pkg.compat.read_secret("TRISMEGISTUS_FOUNDRY_API_KEY")
         missing: list[str] = []
         if not endpoint:
             missing.append("foundry_endpoint setting is empty in active profile")
