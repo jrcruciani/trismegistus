@@ -34,7 +34,7 @@ config_schema:
     choices: [shadow, effort_only, tier_and_effort]
     default: shadow
     label: "Operating mode"
-    description: "shadow logs System-1 verdicts without mutating calls; effort_only modulates reasoning_effort (100% KV-cache warm); tier_and_effort switches wire-compatible Copilot models + effort."
+    description: "shadow logs System-1 verdicts without mutating calls; effort_only modulates reasoning_effort while keeping the active model (effort switches may reset provider prompt cache for that turn); tier_and_effort switches wire-compatible Copilot models + effort."
   backend:
     type: str
     choices: [foundry_systemone, local_systemone, local_logits, hermes_aux]

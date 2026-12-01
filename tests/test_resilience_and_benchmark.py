@@ -537,3 +537,52 @@ def test_heldout_300_dataset_and_shadow_runner(pkg):
     assert report["independent_turns_evaluated"] == 300
     assert report["routing_risk_metrics"]["false_fast_route_rate"] == 0.0
     assert report["per_class"]["ambiguous_trap"]["routed_system2"] == 100
+
+
+def test_read_secret_uses_public_get_secret_only(pkg):
+    """Ensure `compat.read_secret` resolves strictly via `agent.secret_scope.get_secret`."""
+    import ast
+    import types
+
+    compat_src = (ROOT / "compat.py").read_text(encoding="utf-8")
+    tree = ast.parse(compat_src)
+    forbidden = {
+        "get_env_value_prefer_dotenv",
+        "invalidate_env_file_cache",
+        "refresh_installed_secret_scope",
+    }
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.name)
+    assert not (imported_names & forbidden), f"Forbidden private imports found: {imported_names & forbidden}"
+
+    calls: list[str] = []
+    fake_agent = types.ModuleType("agent")
+    fake_scope = types.ModuleType("agent.secret_scope")
+    setattr(fake_scope, "get_secret", lambda name: (calls.append(name) or "  scoped-token-v2  "))
+    setattr(fake_agent, "secret_scope", fake_scope)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("Non-public secret helper must never be called")
+
+    setattr(fake_scope, "invalidate_env_file_cache", _boom)
+    setattr(fake_scope, "refresh_installed_secret_scope", _boom)
+
+    prev_agent = sys.modules.get("agent")
+    prev_scope = sys.modules.get("agent.secret_scope")
+    try:
+        sys.modules["agent"] = fake_agent
+        sys.modules["agent.secret_scope"] = fake_scope
+        assert pkg.compat.read_secret("TRISMEGISTUS_FOUNDRY_API_KEY") == "scoped-token-v2"
+        assert calls == ["TRISMEGISTUS_FOUNDRY_API_KEY"]
+    finally:
+        if prev_agent is None:
+            sys.modules.pop("agent", None)
+        else:
+            sys.modules["agent"] = prev_agent
+        if prev_scope is None:
+            sys.modules.pop("agent.secret_scope", None)
+        else:
+            sys.modules["agent.secret_scope"] = prev_scope

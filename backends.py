@@ -930,7 +930,7 @@ def _build_secondary_systemone_backend(
         cache_ttl=cache_ttl,
         keep_alive=keep_alive,
         opener_factory=opener_factory,
-        secret_refresher=lambda: read_secret("TRISMEGISTUS_SECONDARY_API_KEY", refresh=True),
+        secret_refresher=lambda: read_secret("TRISMEGISTUS_SECONDARY_API_KEY"),
     )
 
 
@@ -963,7 +963,7 @@ def _build_single_backend(
             cache_ttl=cache_ttl,
             keep_alive=keep_alive,
             opener_factory=opener_factory,
-            secret_refresher=lambda: read_secret("TRISMEGISTUS_FOUNDRY_API_KEY", refresh=True),
+            secret_refresher=lambda: read_secret("TRISMEGISTUS_FOUNDRY_API_KEY"),
         )
 
     if kind == "local_systemone":
@@ -981,7 +981,7 @@ def _build_single_backend(
             cache_ttl=cache_ttl,
             keep_alive=keep_alive,
             opener_factory=opener_factory,
-            secret_refresher=lambda: read_secret("TRISMEGISTUS_LOCAL_API_KEY", refresh=True),
+            secret_refresher=lambda: read_secret("TRISMEGISTUS_LOCAL_API_KEY"),
         )
 
     if kind == "local_logits":
