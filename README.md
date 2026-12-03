@@ -24,8 +24,8 @@ pre_llm_call / pre_tool_call                         llm_request middleware     
 • Head+Tail (60/40, 4k chars) + multimodal signals   • Precision-first Step Pacing:       • Closed-Loop Telemetry (ledger.db):
 • Warm TLS 1.3 Keep-Alive + same-model failover        - Paces early small reads (<=2)      cache_read_tokens, cache_hit_rate,
   Foundry -> OpenRouter / Vercel (Decision-1.1)        - Restores xhigh BEFORE synthesis    reasoning_tokens, false_s1_* signals
-• Empirical 2D thresholds + closed-loop guard          - Keeps Claude effort steady to    • Multi-provider Specialty Delegation:
-  per backend (never loosens precision floor)            preserve cache breakpoints         fast_scout / deep_code / arch / long_ctx
+• Empirical 2D thresholds + closed-loop guard          - Keeps Claude/Gemini/MAI steady   • Multi-provider Specialty Delegation:
+  per backend (never loosens precision floor)            to preserve cache breakpoints        fast_scout / deep_code / arch / long_ctx
 ```
 
 ---
@@ -39,8 +39,8 @@ pre_llm_call / pre_tool_call                         llm_request middleware     
    - `LocalLogitsBackend` evaluates all questions **concurrently** (`ThreadPoolExecutor`) under a single global wall-clock deadline.
 2. **Sub-Millisecond S2 Fast-Path & Cache-Safe Step Pacing (`triage.py` / `modulation.py`)**:
    - In active modes, skips triage RTT (`0ms`) when `forced_s2`, `err_streak`, multi-hunk diffs, or stacktrace debug payloads already mandate System 2 (never fast-paths downward to System 1).
-   - **Synthesis-safe Step Pacing**: paces only early small read-only scout steps (`read_streak <= step_pacing_max_reads`, default `2`, `< 6000` chars, no stacktrace) and restores full `high`/`xhigh` effort **before** synthesis/editing; protects Claude prompt-cache breakpoints (`step_pacing_protect_claude_cache: true`); uses constant System-2 context notes with no variable floats.
-   - Robust tool-error detection in `post_tool_call` never misclassifies file contents containing `"error":` from `read_file`/`search_files` as tool failures.
+   - **Synthesis-safe Step Pacing**: paces only early small read-only scout steps (`read_streak <= step_pacing_max_reads`, default `2`, `< 6000` chars, no stacktrace) and restores full `high`/`xhigh` effort **before** synthesis/editing; protects prompt-cache breakpoints on cache-sensitive models — **Claude, Gemini, and MAI-Code** (`step_pacing_protect_claude_cache: true`); uses constant System-2 context notes with no variable floats.
+   - Robust tool-error detection in `post_tool_call` never misclassifies file contents containing `"error":` from `read_file`/`search_files` or transient external web lookup failures (`web_search`/`web_extract`) as model/tool reasoning errors in `err_streak` or closed-loop `false_s1_err_streak`.
 3. **Empirical Risk-Aware Calibration & Reactive Closed-Loop Guard (`calibration.py` / `ledger.py`)**:
    - Per-backend empirical 2D grid calibration (`python3 benchmarks/run_heldout.py --calibrate --target-alpha 0.02 --apply-calibration`) uses full-precision scores and symmetric `0.005` boundary margins to pick `(confidence_threshold, trap_risk_threshold)` stored in `<HERMES_HOME>/plugin-data/trismegistus/calibration.json` (in-sample grid selection is a calibration heuristic; validate on independent out-of-sample splits before treating error rates as risk bounds).
    - Reactive closed-loop monitoring tracks explicit failure proxies over a sliding window of the last 50 **active-mode** turns (`mode != 'shadow'`: `false_s1_err_streak`, `false_s1_escalated`, `false_s1_verify_failed`), tightening thresholds relative to the base floor while the window exceeds `closed_loop_target_alpha` (default `0.03`) and returning to the base floor once a subsequent sliding window is clean. Explicit proxies do not detect all silent quality errors.
@@ -101,7 +101,7 @@ Measured live on `benchmarks/heldout_300.jsonl` (`300/300` OK, `0` errors, `Glob
 | Mode | What it mutates / activates | KV Prompt Cache | Best for |
 |---|---|---|---|
 | `shadow` *(default)* | Nothing — records System-1 verdicts, trap scores & latencies (`fast_path`, `step_pacing`, S2 context note, and `verify_gate` stay inactive) | 100% untouched | Auditing calibration & error rates before rollout |
-| `effort_only` | Keeps active model unchanged; modulates `minimal..xhigh` effort, activates `fast_path` (S2), intra-turn `step_pacing`, constant System-2 context note (`pre_llm_call`), and optional `verify_gate` (`verify_gate_enabled`, may add extra decision calls) | Preserves model & prefix layout; verify in live A/B | **Highest precision + faster multi-step loops** once Foundry error rate < 1% |
+| `effort_only` | Keeps active model unchanged; modulates `minimal..xhigh` effort, activates `fast_path` (S2), intra-turn `step_pacing`, constant System-2 context note (`pre_llm_call`), and optional `verify_gate` (`verify_gate_enabled`, may add extra decision calls) | Preserves model & prefix layout (effort changes lose prompt cache for that turn; mid-turn pacing is disabled on Claude/Gemini/MAI-Code) | **Highest precision + faster multi-step loops** once Foundry error rate < 1% |
 | `tier_and_effort` | Everything in `effort_only` plus wire-compatible Copilot model swaps (`claude-haiku-4.5` ↔ `claude-sonnet-5`, `gpt-5.4-mini` ↔ `gpt-5.4`) | Warm within sticky System-2 turns | Extra Copilot premium-request savings on trivial turns |
 
 ---

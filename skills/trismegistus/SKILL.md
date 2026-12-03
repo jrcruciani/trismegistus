@@ -13,7 +13,7 @@ Trismegistus pairs `Microsoft-Decision-1.1` on Microsoft Foundry (`0` output tok
 - **Sub-Millisecond S2 Fast-Path**: Unmistakable deep-engineering payloads (multi-hunk diffs, stacktraces with code, forced escalations, error streaks) route directly to System 2 (`high`/`xhigh`) in `0 ms` without paying network RTT. Never fast-paths down to System 1.
 - **Asymmetric Precision Floor & Empirical Calibration**: Lowering effort requires calibrated confidence AND low `trap_risk` (auto-tuned per backend via empirical risk-aware 2D grid calibration and conservatively hardened by closed-loop false-S1 signals). Multimodal turns on text-only decision backends (including after failover) never downgrade blindly to System 1.
 - **5-Rung Effort Ladder (`minimal`..`xhigh`)**: Complex engineering tasks unlock `xhigh` reasoning on `gpt-5.4` (`/responses`) and `claude-sonnet-5` (`/chat/completions`).
-- **Synthesis-Safe & Cache-Safe Step Pacing**: Paces only early small read-only scout steps (`read_streak <= 2`, `< 6000` chars, no stacktrace) on cache-resilient families (e.g., GPT-5.4 Responses), automatically restoring full `high`/`xhigh` effort **before** synthesis/editing and keeping Claude effort steady to preserve prompt-cache breakpoints.
+- **Synthesis-Safe & Cache-Safe Step Pacing**: Paces only early small read-only scout steps (`read_streak <= 2`, `< 6000` chars, no stacktrace) on cache-resilient families (e.g., GPT-5.4 Responses), automatically restoring full `high`/`xhigh` effort **before** synthesis/editing and keeping Claude, Gemini, and MAI-Code effort steady to preserve prompt-cache breakpoints.
 
 ## When to Use `trismegistus_escalate`
 
