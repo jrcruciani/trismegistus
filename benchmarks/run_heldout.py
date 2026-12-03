@@ -63,6 +63,14 @@ def _percentile(vals: list[float], pct: float) -> float:
     return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
 
 
+def _portable_dataset_label(dataset_path: Path) -> str:
+    """Format `dataset_path` relative to repo root when inside the repository."""
+    try:
+        return dataset_path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(dataset_path)
+
+
 def wilson_interval(successes: int, total: int, z: float = 1.959964) -> tuple[float, float]:
     """95% Wilson binomial confidence interval `(low, high)`."""
     if total <= 0:
@@ -369,7 +377,7 @@ def compute_benchmark_metrics(
         "backend": backend,
         "mode_enforced": "shadow",
         "shadow_mutations_detected": sum(1 for r in results if r.get("mutated_request")),
-        "dataset": str(dataset_path),
+        "dataset": _portable_dataset_label(dataset_path),
         "independent_turns_evaluated": total,
         "overall_effective_accuracy": round((tp_s1 + s2_pred_s2 + amb_pred_s2) / total, 4) if total else 0.0,
         "precision_by_regime": {
@@ -484,7 +492,7 @@ def run_benchmark(
             "execution_kind": "live_preflight_blocked",
             "backend": backend,
             "mode_enforced": "shadow",
-            "dataset": str(dataset_path),
+            "dataset": _portable_dataset_label(dataset_path),
             "dataset_verified_turns": len(items),
             "dataset_class_counts": dict(Counter(x["label"] for x in items)),
             "blocker": detail,

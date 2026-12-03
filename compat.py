@@ -109,9 +109,9 @@ def user_agent() -> str:
     try:
         from hermes_cli.version_info import hermes_user_agent
 
-        return hermes_user_agent("trismegistus/0.3.3")
+        return hermes_user_agent("trismegistus/0.3.4")
     except ImportError:
-        return "Hermes-Trismegistus/0.3.3"
+        return "Hermes-Trismegistus/0.3.4"
 
 
 def plugin_data_dir(plugin_name: str = "trismegistus") -> Path:

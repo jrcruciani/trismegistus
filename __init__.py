@@ -33,7 +33,7 @@ from .triage import (
     run_turn_triage,
 )
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 _CONSTANT_SYSTEM2_PLAN_NOTE = (
     "[Trismegistus System-2 Note: High structural complexity detected. "
@@ -92,8 +92,16 @@ def _extract_usage_metrics(usage: Any) -> tuple[int, int, int, int, int]:
     return in_tok, out_tok, cache_read, cache_write, reasoning_tok
 
 
+_EXTERNAL_WEB_LOOKUP_TOOLS: frozenset[str] = frozenset({"web_search", "web_extract"})
+
+
 def _is_tool_result_error(tool_name: str, result: Any, status: str) -> bool:
-    """Detect real tool failures without false positives on file contents containing `'error':`."""
+    """Detect real tool failures without false positives on file contents or external web backends."""
+    # Upstream web search / page extraction failures (e.g. DDGS empty results, search-only
+    # web_extract, HTTP 403/429/paywalls) reflect external network/backend state rather than a
+    # System-1 reasoning mistake; never let them increment err_streak or poison closed-loop metrics.
+    if tool_name in _EXTERNAL_WEB_LOOKUP_TOOLS:
+        return False
     if str(status or "").strip().lower() == "error":
         return True
     # Read-only scout tools return raw source files / JSON documents that legitimately contain

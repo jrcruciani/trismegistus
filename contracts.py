@@ -127,6 +127,7 @@ class DecisionBatchResult:
     error: str | None = None
     cached: bool = False
     failover_used: bool = False
+    supports_multimodal: bool = False
 
     @property
     def ok(self) -> bool:

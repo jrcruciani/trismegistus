@@ -409,9 +409,11 @@ def run_turn_triage(
         effective_tier = "system2"
         trap_blocked = True
 
-    # 3. Multimodal blind guard: if turn includes images and decision backend cannot inspect images,
-    #    never downgrade blindly to System 1!
-    if meta.get("has_images") and not (backend_supports_mm and multimodal_enabled) and effective_tier == "system1":
+    # 3. Multimodal blind guard: if turn includes images and the responding decision backend
+    #    cannot inspect images (including after failover to a text-only fallback), never
+    #    downgrade blindly to System 1!
+    effective_mm = bool(getattr(batch, "supports_multimodal", backend_supports_mm))
+    if meta.get("has_images") and not (effective_mm and multimodal_enabled) and effective_tier == "system1":
         effective_tier = "system2"
         trap_blocked = True
 

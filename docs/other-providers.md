@@ -53,14 +53,7 @@ Do not assume OpenAI-compatible means reasoning-compatible. Several services acc
 
 ### Anthropic
 
-Use `shadow` until there is an Anthropic adapter. Direct model execution and delegation require explicit handling for:
-
-- Anthropic message format and tool-use blocks;
-- extended-thinking configuration and budget semantics;
-- signed or opaque thinking blocks that must survive a tool loop;
-- provider-specific model IDs and fallback policies.
-
-Copilot aliases for Claude models must not be assumed to be valid direct Anthropic IDs.
+`providers_adapter.py` includes `AnthropicAdapter` (cache-safe by default): it never injects Copilot `reasoning_effort`, preserves fixed `thinking.budget_tokens` prompt-cache breakpoints, and only modulates `output_config.effort` when the caller already opted into adaptive thinking (`thinking.type == "adaptive"`). Start in `shadow` and verify full tool loops before activating modulation; direct model execution and delegation still require provider-native model IDs (Copilot aliases for Claude models must not be assumed to be valid direct Anthropic IDs) and preserving signed/opaque thinking blocks.
 
 ### Gemini
 
@@ -91,18 +84,16 @@ Local endpoints can reduce external data flow but need explicit capability check
 
 Unknown capabilities should fail closed or fall back to the active model in System 2. Do not silently route to another backend because the local backend is unavailable.
 
-## Recommended delegation design
+## Provider-neutral delegation routes
 
-The current `delegation.py` contains Copilot-specific defaults for `fast_scout`, `deep_code`, `architecture`, and `long_context`. With another provider, configure complete routes instead of selecting only a provider name.
-
-A future provider-neutral route should be able to specify:
+The default presets in `delegation.py` target GitHub Copilot for `fast_scout`, `deep_code`, `architecture`, and `long_context`. On non-Copilot providers, configure complete per-specialty routes under `delegation.backends.trismegistus.routes` (supported in `v0.3.0+`):
 
 ```yaml
 routes:
   fast_scout:
     provider: <provider>
     model: <model-id>
-    api_mode: <chat_completions|responses|provider-native>
+    api_mode: <chat_completions|codex_responses|anthropic_messages>
   deep_code:
     provider: <provider>
     model: <model-id>
