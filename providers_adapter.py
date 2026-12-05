@@ -35,11 +35,17 @@ EFFORTS_CLAUDE5: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORTS_GROK46_PLUS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 
 COPILOT_ID_ALIASES: dict[str, str] = {
+    "claude-opus-5-5": "claude-opus-5.5",
+    "claude-sonnet-5-5": "claude-sonnet-5.5",
+    "claude-haiku-5-5": "claude-haiku-5.5",
     "claude-opus-4-6": "claude-opus-4.6",
     "claude-sonnet-4-6": "claude-sonnet-4.6",
     "claude-sonnet-4-5": "claude-sonnet-4.5",
     "claude-sonnet-4-0": "claude-sonnet-4",
     "claude-haiku-4-5": "claude-haiku-4.5",
+    "anthropic/claude-opus-5.5": "claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5": "claude-sonnet-5.5",
+    "anthropic/claude-haiku-5.5": "claude-haiku-5.5",
     "anthropic/claude-opus-4.6": "claude-opus-4.6",
     "anthropic/claude-sonnet-5": "claude-sonnet-5",
     "anthropic/claude-opus-5": "claude-opus-5",
@@ -347,9 +353,12 @@ class CopilotAdapter(ProviderAdapter):
             return "gpt-5.4" if low in ("gpt-5.4-mini",) else (norm or "gpt-5.4")
 
         if fam == "claude":
+            is_claude_55 = any(tag in low for tag in ("-5.5", "-5-5"))
             if target_tier == "system1":
-                return "claude-haiku-4.5"
-            return "claude-sonnet-5" if "haiku" in low else norm
+                return "claude-haiku-5.5" if is_claude_55 else "claude-haiku-4.5"
+            if "haiku" in low:
+                return "claude-sonnet-5.5" if is_claude_55 else "claude-sonnet-5"
+            return norm
         if fam == "gemini":
             if target_tier == "system1":
                 return "gemini-3-flash-preview"

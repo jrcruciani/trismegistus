@@ -1250,5 +1250,218 @@ def test_v034_external_web_lookup_errors_never_poison_err_streak_or_closed_loop(
         api_mode="codex_responses",
         api_call_count=3,
     )
+    assert c_esc["request"]["model"] == "mai-code-2"
     assert "err_streak->s2" in c_esc["reason"]
     assert "tier=system2" in c_esc["reason"]
+
+
+def test_v035_claude55_default_peer_and_backwards_compat(pkg):
+    """Claude 5.5 routes System-1 to generation-matched claude-haiku-5.5 while Claude 4.x keeps claude-haiku-4.5."""
+    peer = pkg.copilot_lanes.default_copilot_peer
+    assert peer("claude-opus-5.5", "system1", "chat_completions") == "claude-haiku-5.5"
+    assert peer("claude-opus-5.5", "system2", "chat_completions") == "claude-opus-5.5"
+    assert peer("claude-sonnet-5.5", "system1", "chat_completions") == "claude-haiku-5.5"
+    assert peer("claude-haiku-5.5", "system2", "chat_completions") == "claude-sonnet-5.5"
+    assert peer("anthropic/claude-opus-5.5", "system1", "chat_completions") == "claude-haiku-5.5"
+    # Backwards-compatible for Claude 4.x orgs
+    assert peer("claude-sonnet-4.6", "system1", "chat_completions") == "claude-haiku-4.5"
+    assert peer("claude-haiku-4.5", "system2", "chat_completions") == "claude-sonnet-5"
+
+    # End-to-end tier_and_effort on claude-opus-5.5 selects claude-haiku-5.5 @ low on a fresh/cold turn
+    from test_pipeline import _StubPluginContext
+
+    ctx = _StubPluginContext(
+        config={"mode": "tier_and_effort", "backend": "hermes_aux", "confidence_threshold": 0.82},
+        scripted_decisions=[
+            {
+                "tier": {"choice": "system1", "confidence": 0.96},
+                "effort": {"score": 0.4, "confidence": 0.92},
+                "trap_risk": {"noul": 0.05},
+                "needs_plan": {"noul": 0.05},
+            }
+        ],
+    )
+    pkg.register(ctx)
+    ctx.hooks["pre_llm_call"](
+        session_id="ses_c55",
+        user_message="What port does HTTPS use?",
+        conversation_history=[],
+        model="claude-opus-5.5",
+    )
+    out = ctx.middleware["llm_request"](
+        request={"model": "claude-opus-5.5", "reasoning_effort": "high", "messages": [{"role": "user", "content": "hi"}]},
+        session_id="ses_c55",
+        provider="copilot",
+        model="claude-opus-5.5",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert out["request"]["model"] == "claude-haiku-5.5"
+    assert out["request"]["reasoning_effort"] == "low"
+
+
+def test_v035_warm_cache_hysteresis_protects_ttft_without_blocking_upgrades_or_cold_swaps(pkg):
+    """Warm large contexts hold model & effort steady for TTFT; upgrades, cold sessions, small contexts & xhigh drops pass."""
+    import time
+    from test_pipeline import _StubPluginContext
+
+    ctx = _StubPluginContext(
+        config={
+            "mode": "tier_and_effort",
+            "backend": "hermes_aux",
+            "warm_cache_hysteresis_enabled": True,
+            "warm_cache_ttl_seconds": 270.0,
+            "warm_cache_min_tokens": 24000,
+        },
+        scripted_decisions=[
+            # Turn 1: S2 high on claude-opus-5.5 (builds warm 40k context)
+            {"tier": {"choice": "system2", "confidence": 0.95}, "effort": {"score": 3.0}, "trap_risk": {"noul": 0.4}, "needs_plan": {"noul": 0.4}},
+            # Turn 2: S1 low while warm & 40k context -> MUST hold opus-5.5 @ high (step 1 AND step 2)
+            {"tier": {"choice": "system1", "confidence": 0.97}, "effort": {"score": 0.4}, "trap_risk": {"noul": 0.05}, "needs_plan": {"noul": 0.05}},
+            # Turn 3: S2 xhigh while warm & 40k context -> MUST allow upward precision escalation!
+            {"tier": {"choice": "system2", "confidence": 0.99}, "effort": {"score": 3.7}, "trap_risk": {"noul": 0.8}, "needs_plan": {"noul": 0.8}},
+            # Turn 4: S2 medium right after xhigh -> MUST NOT stay stuck in xhigh across turns!
+            {"tier": {"choice": "system2", "confidence": 0.92}, "effort": {"score": 2.0}, "trap_risk": {"noul": 0.2}, "needs_plan": {"noul": 0.2}},
+            # Turn 5: S1 low after TTL expires (>270s cold) -> MUST swap to claude-haiku-5.5 @ low!
+            {"tier": {"choice": "system1", "confidence": 0.98}, "effort": {"score": 0.3}, "trap_risk": {"noul": 0.04}, "needs_plan": {"noul": 0.04}},
+        ],
+    )
+    pkg.register(ctx)
+    req_opus = {"model": "claude-opus-5.5", "reasoning_effort": "high", "messages": [{"role": "user", "content": "msg"}]}
+
+    # Turn 1: S2 high, record 40k warm context
+    ctx.hooks["pre_llm_call"](session_id="ses_warm", user_message="Audit module A", conversation_history=[], model="claude-opus-5.5")
+    t1 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert t1["request"]["model"] == "claude-opus-5.5"
+    assert t1["request"]["reasoning_effort"] == "high"
+    ctx.hooks["post_api_request"](session_id="ses_warm", api_duration=4.2, usage={"input_tokens": 2000, "cache_read_tokens": 38000, "output_tokens": 400})
+
+    # Turn 2: warm (<270s) + 40k tokens -> holds claude-opus-5.5 @ high across step 1 AND step 2!
+    ctx.hooks["pre_llm_call"](session_id="ses_warm", user_message="List the exported names", conversation_history=[], model="claude-opus-5.5")
+    t2_s1 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert t2_s1["request"]["model"] == "claude-opus-5.5"
+    assert t2_s1["request"]["reasoning_effort"] == "high"
+    assert "cache_hold" in t2_s1["reason"]
+    assert "wire_guard" not in t2_s1["reason"]
+
+    t2_s2 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=2)
+    assert t2_s2["request"]["model"] == "claude-opus-5.5"
+    assert t2_s2["request"]["reasoning_effort"] == "high"
+    ctx.hooks["post_api_request"](session_id="ses_warm", api_duration=2.8, usage={"input_tokens": 1200, "cache_read_tokens": 40000, "output_tokens": 120})
+
+    # Turn 3: precision upgrade to xhigh MUST pass even when warm & 40k tokens
+    ctx.hooks["pre_llm_call"](session_id="ses_warm", user_message="Prove lock-free invariant", conversation_history=[], model="claude-opus-5.5")
+    t3 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert t3["request"]["model"] == "claude-opus-5.5"
+    assert t3["request"]["reasoning_effort"] == "xhigh"
+    assert "cache_hold" not in t3["reason"]
+    ctx.hooks["post_api_request"](session_id="ses_warm", api_duration=9.5, usage={"input_tokens": 1500, "cache_read_tokens": 41000, "output_tokens": 800})
+
+    # Turn 4: after xhigh, dropping back to medium MUST be allowed (never trap session in xhigh)
+    ctx.hooks["pre_llm_call"](session_id="ses_warm", user_message="Summarize the diff", conversation_history=[], model="claude-opus-5.5")
+    t4 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert t4["request"]["model"] == "claude-opus-5.5"
+    assert t4["request"]["reasoning_effort"] == "medium"
+    assert "cache_hold" not in t4["reason"]
+
+    # Turn 5: once cache expires (>270s), S1 MUST swap cleanly to claude-haiku-5.5 @ low
+    ctx.state.set("last_api_ts:ses_warm", time.time() - 400.0)
+    ctx.hooks["pre_llm_call"](session_id="ses_warm", user_message="Convert 5km to miles", conversation_history=[], model="claude-opus-5.5")
+    t5 = ctx.middleware["llm_request"](request=req_opus, session_id="ses_warm", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert t5["request"]["model"] == "claude-haiku-5.5"
+    assert t5["request"]["reasoning_effort"] == "low"
+    assert "cache_hold" not in t5["reason"]
+
+    # Cache-resilient model (gpt-5.4 on codex_responses) holds model swap on large warm context
+    # but STILL allows effort downgrade high -> low because effort changes preserve its prefix cache!
+    ctx_gpt = _StubPluginContext(
+        config={
+            "mode": "tier_and_effort",
+            "backend": "hermes_aux",
+            "warm_cache_hysteresis_enabled": True,
+            "warm_cache_ttl_seconds": 270.0,
+            "warm_cache_min_tokens": 24000,
+        },
+        scripted_decisions=[
+            {"tier": {"choice": "system1", "confidence": 0.98}, "effort": {"score": 0.4}, "trap_risk": {"noul": 0.04}, "needs_plan": {"noul": 0.04}},
+        ],
+    )
+    pkg.register(ctx_gpt)
+    ctx_gpt.state.set("last_api_ts:ses_gpt", time.time() - 30.0)
+    ctx_gpt.state.set("last_applied_model:ses_gpt", "gpt-5.4")
+    ctx_gpt.state.set("last_applied_effort:ses_gpt", "high")
+    ctx_gpt.state.set("last_context_tokens:ses_gpt", 50000)
+    ctx_gpt.hooks["pre_llm_call"](session_id="ses_gpt", user_message="Quick lookup", conversation_history=[], model="gpt-5.4")
+    tg = ctx_gpt.middleware["llm_request"](
+        request={"model": "gpt-5.4", "input": []},
+        session_id="ses_gpt",
+        provider="copilot",
+        model="gpt-5.4",
+        api_mode="codex_responses",
+        api_call_count=1,
+    )
+    assert tg["request"]["model"] == "gpt-5.4"
+    assert tg["request"]["reasoning"]["effort"] == "low"
+    assert "warm_cache_hold(model)" in tg["reason"]
+
+
+def test_v035_xhigh_recovery_decay_after_error_streak_and_preserves_explicit_escalation(pkg):
+    """Error-streak xhigh decays back to System-2 high after 2 clean tool calls; explicit escalation stays xhigh."""
+    from test_pipeline import _StubPluginContext
+
+    ctx = _StubPluginContext(
+        config={
+            "mode": "effort_only",
+            "backend": "hermes_aux",
+            "escalate_after_errors": 2,
+            "xhigh_recovery_successes": 2,
+        },
+        scripted_decisions=[
+            {"tier": {"choice": "system1", "confidence": 0.95}, "effort": {"score": 0.4}, "trap_risk": {"noul": 0.05}, "needs_plan": {"noul": 0.05}},
+            {"tier": {"choice": "system2", "confidence": 0.95}, "effort": {"score": 2.1}, "trap_risk": {"noul": 0.30}, "needs_plan": {"noul": 0.30}},
+        ],
+    )
+    pkg.register(ctx)
+    req = {"model": "claude-opus-5.5", "reasoning_effort": "high", "messages": []}
+
+    # Turn 1: starts S1 low -> 2 tool errors escalate to S2 xhigh
+    ctx.hooks["pre_llm_call"](session_id="ses_decay", user_message="Run check", conversation_history=[], model="claude-opus-5.5")
+    s1 = ctx.middleware["llm_request"](request=req, session_id="ses_decay", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=1)
+    assert s1["request"]["reasoning_effort"] == "low"
+
+    ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 1}', status="error", session_id="ses_decay")
+    ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 1}', status="error", session_id="ses_decay")
+    s2 = ctx.middleware["llm_request"](request=req, session_id="ses_decay", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=2)
+    assert s2["request"]["reasoning_effort"] == "xhigh"
+    assert "err_streak->s2" in s2["reason"]
+
+    # 1st clean tool call -> still xhigh for verification pass (1 < 2)
+    ctx.hooks["post_tool_call"](tool_name="patch", result='{"success": true}', status="ok", session_id="ses_decay")
+    s3 = ctx.middleware["llm_request"](request=req, session_id="ses_decay", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=3)
+    assert s3["request"]["reasoning_effort"] == "xhigh"
+    assert "xhigh_decayed" not in s3["reason"]
+
+    # 2nd consecutive clean tool call -> decays xhigh -> System-2 high (never drops below high!)
+    ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 0}', status="ok", session_id="ses_decay")
+    s4 = ctx.middleware["llm_request"](request=req, session_id="ses_decay", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=4)
+    assert s4["request"]["reasoning_effort"] == "high"
+    assert "tier=system2" in s4["reason"]
+    assert "xhigh_decayed" in s4["reason"]
+
+    # Another 2 consecutive errors in the SAME turn -> immediately re-escalates to xhigh!
+    ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 1}', status="error", session_id="ses_decay")
+    ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 1}', status="error", session_id="ses_decay")
+    s5 = ctx.middleware["llm_request"](request=req, session_id="ses_decay", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=5)
+    assert s5["request"]["reasoning_effort"] == "xhigh"
+    assert "xhigh_decayed" not in s5["reason"]
+
+    # Turn 2: explicit trismegistus_escalate MUST NEVER decay even after 3 consecutive clean tool calls
+    ctx.hooks["pre_llm_call"](session_id="ses_exp", user_message="Inspect race condition", conversation_history=[], model="claude-opus-5.5")
+    ctx.tools["trismegistus_escalate"]["handler"]({"reason": "memory ordering invariant"}, session_id="ses_exp")
+    e1 = ctx.middleware["llm_request"](request=req, session_id="ses_exp", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=2)
+    assert e1["request"]["reasoning_effort"] == "xhigh"
+    for _ in range(3):
+        ctx.hooks["post_tool_call"](tool_name="terminal", result='{"exit_code": 0}', status="ok", session_id="ses_exp")
+    e2 = ctx.middleware["llm_request"](request=req, session_id="ses_exp", provider="copilot", model="claude-opus-5.5", api_mode="chat_completions", api_call_count=5)
+    assert e2["request"]["reasoning_effort"] == "xhigh"
+    assert "xhigh_decayed" not in e2["reason"]

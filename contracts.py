@@ -171,6 +171,9 @@ class TriageVerdict:
     calibration_source: str = "config"
     applied_conf_threshold: float = 0.82
     applied_trap_threshold: float = 0.50
+    explicit_escalation: bool = False
+    cache_held: bool = False
+    xhigh_decayed: bool = False
 
     def __post_init__(self) -> None:
         if not self.initial_effective_tier:
@@ -188,6 +191,10 @@ class TriageVerdict:
             flags.append("trap_guard->s2")
         if self.step_paced:
             flags.append("step_paced")
+        if self.cache_held:
+            flags.append("cache_hold")
+        if self.xhigh_decayed:
+            flags.append("xhigh_decayed")
         if self.sticky_override:
             flags.append("sticky->s2")
         if self.error_streak_override:
