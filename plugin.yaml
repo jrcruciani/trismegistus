@@ -4,7 +4,7 @@
 # only when `manifest_version >= 2`. Omitting `manifest_version` keeps `config_schema`,
 # `capabilities`, `requires_hermes`, and `provides_middleware` fully active with zero warnings.
 name: trismegistus
-version: "0.3.4"
+version: "0.3.5"
 requires_hermes: ">=0.23.0"
 author: Jorge Luis Revilla
 license: MIT
@@ -123,6 +123,26 @@ config_schema:
     default: true
     label: "Protect Prompt Cache on Step Pacing"
     description: "Keep reasoning effort steady mid-turn on cache-sensitive models (Claude, Gemini, MAI-Code) so effort switches never invalidate prompt cache breakpoints."
+  warm_cache_hysteresis_enabled:
+    type: bool
+    default: true
+    label: "Warm-Cache Hysteresis (Performance)"
+    description: "Preserve warm prompt KV-cache across consecutive turns (< TTL) on large contexts for faster TTFT: holds steady effort on cache-sensitive models and avoids cold-prefill model downgrades while always allowing upward precision escalations."
+  warm_cache_ttl_seconds:
+    type: float
+    default: 270.0
+    label: "Warm-Cache Hysteresis Window (seconds)"
+    description: "Time window after the previous LLM call during which the prompt KV-cache is considered warm (270s fits inside Anthropic's 5-minute ephemeral cache TTL)."
+  warm_cache_min_tokens:
+    type: int
+    default: 24000
+    label: "Warm-Cache Minimum Context Tokens"
+    description: "Minimum prompt context size (tokens) before warm-cache hysteresis holds model/effort steady; below this threshold, cold prefills are fast enough that System-1 routing still wins wall-clock latency."
+  xhigh_recovery_successes:
+    type: int
+    default: 2
+    label: "xhigh Recovery Decay (Clean Tool Successes)"
+    description: "After an error-streak escalation to xhigh, consecutive successful tool calls required before relaxing effort from xhigh back to System-2 high (0 disables decay; explicit escalations never decay)."
   fast_path_enabled:
     type: bool
     default: true

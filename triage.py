@@ -252,16 +252,19 @@ def run_turn_triage(
     err_streak = int(ctx.state.get(f"err_streak:{session_id}", default=0) or 0) if session_id else 0
     forced_s2 = bool(ctx.state.get(f"force_s2:{session_id}", default=False)) if session_id else False
 
-    # Reset per-turn step-pacing counters on fresh user turn entry
+    # Reset per-turn step-pacing and xhigh-recovery counters on fresh user turn entry
     if session_id:
         ctx.state.set(f"read_streak:{session_id}", 0)
         ctx.state.set(f"last_phase:{session_id}", "turn_start")
         ctx.state.set(f"last_read_chars:{session_id}", 0)
         ctx.state.set(f"last_read_complex:{session_id}", False)
+        ctx.state.set(f"ok_streak_after_err:{session_id}", 0)
 
     user_excerpt, meta = _extract_user_state(user_message, max_chars)
     is_multimodal = bool(meta.get("has_images") or meta.get("attachment_types"))
     error_override = err_streak >= err_cap
+    if session_id:
+        ctx.state.set(f"err_escalated_turn:{session_id}", bool(error_override and not forced_s2))
 
     # Speed optimization: in active modes, skip the network triage RTT entirely when System-2 xhigh
     # is already forced by explicit escalation or error streak!
@@ -293,6 +296,7 @@ def run_turn_triage(
             calibration_source=calibration_source,
             applied_conf_threshold=conf_threshold,
             applied_trap_threshold=trap_threshold,
+            explicit_escalation=bool(forced_s2),
         )
 
     backend = build_decision_backend(ctx, opener_factory=opener_factory)
@@ -378,6 +382,7 @@ def run_turn_triage(
             calibration_source=calibration_source,
             applied_conf_threshold=conf_threshold,
             applied_trap_threshold=trap_threshold,
+            explicit_escalation=bool(forced_s2),
         )
 
     tier_ans = batch.answers.get("tier")
@@ -457,6 +462,7 @@ def run_turn_triage(
         calibration_source=calibration_source,
         applied_conf_threshold=conf_threshold,
         applied_trap_threshold=trap_threshold,
+        explicit_escalation=bool(forced_s2),
     )
 
 

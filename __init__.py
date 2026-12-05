@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 from .backends import build_decision_backend
@@ -33,7 +34,7 @@ from .triage import (
     run_turn_triage,
 )
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 
 _CONSTANT_SYSTEM2_PLAN_NOTE = (
     "[Trismegistus System-2 Note: High structural complexity detected. "
@@ -279,6 +280,8 @@ def register(ctx: Any) -> None:
         reason = str((params or {}).get("reason") or "agent requested System-2 escalation")[:300]
         if session_id:
             ctx.state.set(f"force_s2:{session_id}", True)
+            ctx.state.set(f"err_escalated_turn:{session_id}", False)
+            ctx.state.set(f"ok_streak_after_err:{session_id}", 0)
         verdict = registry.get(session_id)
         if verdict is not None:
             if verdict.initial_effective_tier == "system1" and verdict.turn_outcome == "clean":
@@ -290,6 +293,7 @@ def register(ctx: Any) -> None:
             verdict.effective_tier = "system2"
             verdict.effective_effort = "xhigh"
             verdict.sticky_override = True
+            verdict.explicit_escalation = True
         return json.dumps(
             {
                 "ok": True,
@@ -382,9 +386,12 @@ def register(ctx: Any) -> None:
             ctx.state.set(phase_key, "verify_or_act")
             ctx.state.set(chars_key, 0)
             ctx.state.set(complex_key, False)
+            ctx.state.set(f"ok_streak_after_err:{session_id}", 0)
             err_cap = max(1, int(ctx.get_config("escalate_after_errors", default=2) or 2))
             if new_err >= err_cap:
                 verdict = registry.get(session_id)
+                if verdict is None or not verdict.explicit_escalation:
+                    ctx.state.set(f"err_escalated_turn:{session_id}", True)
                 if verdict is not None and verdict.initial_effective_tier == "system1" and verdict.turn_outcome == "clean":
                     verdict.turn_outcome = "false_s1_err_streak"
                     try:
@@ -394,6 +401,9 @@ def register(ctx: Any) -> None:
             return
 
         ctx.state.set(err_key, 0)
+        if bool(ctx.state.get(f"err_escalated_turn:{session_id}", default=False)):
+            cur_ok = int(ctx.state.get(f"ok_streak_after_err:{session_id}", default=0) or 0)
+            ctx.state.set(f"ok_streak_after_err:{session_id}", cur_ok + 1)
         if tool_name in READ_ONLY_SCOUT_TOOLS:
             cur_reads = int(ctx.state.get(read_key, default=0) or 0)
             result_str = str(result or "")
@@ -493,6 +503,15 @@ def register(ctx: Any) -> None:
             return
         mode = str(ctx.get_config("mode", default="shadow") or "shadow")
         in_tok, out_tok, cache_read, cache_write, reasoning_tok = _extract_usage_metrics(usage)
+        if session_id and mode != "shadow":
+            ctx.state.set(f"last_api_ts:{session_id}", time.time())
+            if verdict.applied_model:
+                ctx.state.set(f"last_applied_model:{session_id}", verdict.applied_model)
+            if verdict.applied_effort and not str(verdict.applied_effort).startswith("shadow("):
+                ctx.state.set(f"last_applied_effort:{session_id}", verdict.applied_effort)
+            total_ctx_tokens = int(in_tok or 0) + int(cache_read or 0)
+            if total_ctx_tokens > 0:
+                ctx.state.set(f"last_context_tokens:{session_id}", total_ctx_tokens)
         try:
             record_turn_completion(
                 verdict=verdict,
