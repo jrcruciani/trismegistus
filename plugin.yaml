@@ -6,7 +6,7 @@
 name: trismegistus
 version: "0.3.5"
 requires_hermes: ">=0.23.0"
-author: Jorge Luis Revilla
+author: J.R. Cruciani
 license: MIT
 description: "Precision & speed System-1 / System-2 cognitive router (Triage -> Modulation -> Call) with Microsoft-Decision-1.1, empirical risk-aware calibration, closed-loop precision guard, multimodal & KV-cache awareness."
 optional_env:
