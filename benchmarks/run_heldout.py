@@ -220,6 +220,7 @@ class _OfflineWireOpener:
                 },
                 "trap_risk": {"type": "noul", "noul": round(trap_p, 4)},
                 "needs_plan": {"type": "noul", "noul": round(plan_p, 4)},
+                "task_shift": {"type": "noul", "noul": 0.25 if cls == "s1" else 0.78},
             },
             "usage": {"input_tokens": approx_tokens, "output_tokens": 0},
         }
@@ -451,9 +452,15 @@ def run_benchmark(
     include_predictions: bool = False,
     max_error_rate: float = 0.10,
     min_calibration_samples: int = 50,
+    policy_path: Path | None = None,
 ) -> dict[str, Any]:
     pkg = _load_trismegistus_pkg()
     pkg.backends.clear_backend_caches()
+    active_policy = (
+        pkg.policy.load_policy_file(policy_path, source=f"cli:{policy_path.name}")
+        if policy_path is not None
+        else pkg.policy.load_default_policy()
+    )
 
     items = load_heldout_dataset(dataset_path)
     if limit is not None and limit > 0:
@@ -530,6 +537,7 @@ def run_benchmark(
                 model=str(item.get("active_model") or "gpt-5.4"),
                 platform="cli",
                 opener_factory=opener_factory,
+                policy=active_policy,
             )
             registry.put(sid, verdict)
 
@@ -562,6 +570,9 @@ def run_benchmark(
                     "trap_risk_prob": float(verdict.trap_risk_prob),
                     "abstained": verdict.abstained,
                     "trap_blocked": verdict.trap_blocked,
+                    "policy_version": verdict.policy_version,
+                    "rule_id": verdict.rule_id,
+                    "task_shift_prob": float(verdict.task_shift_prob),
                     "latency_ms": round(verdict.decision_latency_ms, 2),
                     "input_tokens": verdict.decision_input_tokens,
                     "error_category": pkg.ledger.classify_error_category(verdict.error),
@@ -579,6 +590,11 @@ def run_benchmark(
         dataset_path=dataset_path,
         max_error_rate=max_error_rate,
     )
+    report["policy"] = {
+        "policy_version": active_policy.policy_version,
+        "source": active_policy.source,
+        "rules_by_id": dict(Counter(r["rule_id"] for r in results if r.get("rule_id"))),
+    }
     if calibrate:
         cal_backend = "foundry_systemone" if is_offline else backend
         cal_profile = pkg.calibration.calibrate_thresholds(
@@ -640,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-error-rate", type=float, default=0.10, help="Mark benchmark degraded and refuse calibration save above this error rate.")
     parser.add_argument("--min-calibration-samples", type=int, default=50, help="Minimum OK turns required before persisting a conformal calibration profile.")
     parser.add_argument("--dump-predictions", action="store_true", help="Include per-turn raw verdicts in JSON output.")
+    parser.add_argument("--policy", type=Path, default=None, help="Optional declarative routing policy JSON to evaluate/compare.")
     parser.add_argument("--audit-ledger", type=Path, default=None, help="Audit and deduplicate an existing SQLite ledger.db read-only.")
     parser.add_argument("--output", type=Path, default=None, help="Write JSON report to file.")
     args = parser.parse_args(argv)
@@ -665,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
             include_predictions=args.dump_predictions,
             max_error_rate=args.max_error_rate,
             min_calibration_samples=args.min_calibration_samples,
+            policy_path=args.policy,
         )
 
     serialized = json.dumps(report, indent=2, ensure_ascii=False)

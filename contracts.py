@@ -174,6 +174,14 @@ class TriageVerdict:
     explicit_escalation: bool = False
     cache_held: bool = False
     xhigh_decayed: bool = False
+    policy_version: str = ""
+    rule_id: str = ""
+    task_shift_prob: float = 0.5
+    skipped_model: str = ""
+    fallback_reason: str = ""
+    critique_verdict: str = ""
+    critique_model: str = ""
+    critique_latency_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.initial_effective_tier:
@@ -181,6 +189,8 @@ class TriageVerdict:
 
     def summary_tag(self) -> str:
         flags: list[str] = []
+        if self.rule_id:
+            flags.append(f"rule:{self.rule_id}")
         if self.fast_pathed:
             flags.append(f"fast_path:{self.fast_path_reason or 's2'}")
         if self.multimodal:
@@ -201,6 +211,10 @@ class TriageVerdict:
             flags.append("err_streak->s2")
         if self.wire_guarded:
             flags.append("wire_guard")
+        if self.skipped_model:
+            flags.append(f"health_skip:{self.skipped_model}")
+        if self.critique_verdict:
+            flags.append(f"critique:{self.critique_verdict}")
         if self.cached:
             flags.append("cached")
         if self.failover_used:

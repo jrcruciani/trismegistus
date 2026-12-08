@@ -104,14 +104,17 @@ def jwt_seconds_until_expiry(value: str, *, now: float | None = None) -> float |
     return float(exp) - ref
 
 
+from ._version import __version__
+
+
 def user_agent() -> str:
     """Return the canonical Hermes User-Agent header when inside Hermes."""
     try:
         from hermes_cli.version_info import hermes_user_agent
 
-        return hermes_user_agent("trismegistus/0.3.4")
+        return hermes_user_agent(f"trismegistus/{__version__}")
     except ImportError:
-        return "Hermes-Trismegistus/0.3.4"
+        return f"Hermes-Trismegistus/{__version__}"
 
 
 def plugin_data_dir(plugin_name: str = "trismegistus") -> Path:

@@ -11,6 +11,7 @@ from .calibration import compute_closed_loop_adjustment, load_calibration_profil
 from .compat import redact_text
 from .contracts import EFFORT_LADDER, CognitiveTier, DecisionQuestion, TriageVerdict
 from .ledger import recent_closed_loop_window
+from .policy import RoutingPolicy, evaluate_fast_path_rules, load_active_policy, load_default_policy
 
 TURN_QUESTIONS: dict[str, DecisionQuestion] = {
     "tier": DecisionQuestion.choice(
@@ -46,6 +47,12 @@ TURN_QUESTIONS: dict[str, DecisionQuestion] = {
         "Should the agent formulate an explicit step-by-step verification plan before acting?",
         when_true="Complex multi-step change where acting without a plan risks breaking invariants",
         when_false="Direct question or bounded task that needs no upfront planning scaffold",
+    ),
+    "task_shift": DecisionQuestion.noul(
+        "Does this user turn shift to a genuinely different task scope, problem domain, "
+        "or complexity regime compared to the recent conversation turns?",
+        when_true="Starts a new topic, escalates from a localized edit to a cross-cutting refactor, or changes domain",
+        when_false="Continues the same ongoing task, narrow follow-up refinement, or closely related question",
     ),
 }
 
@@ -143,6 +150,7 @@ def _evaluate_s2_fast_path(
     meta: dict[str, Any],
     *,
     backend_supports_multimodal: bool,
+    policy: RoutingPolicy | None = None,
 ) -> tuple[bool, str, str]:
     """Sub-millisecond precision-first fast-path strictly upward to System 2.
 
@@ -150,19 +158,14 @@ def _evaluate_s2_fast_path(
     Saves 150-500ms of triage network latency on unmistakably deep engineering inputs.
     Returns `(triggered, reason, effort)`.
     """
-    if meta.get("has_diff") and int(meta.get("diff_hunk_count", 0)) >= 3:
-        return True, "multi_hunk_diff", "high"
-    if meta.get("has_stacktrace") and (meta.get("has_code_blocks") or int(meta.get("char_length", 0)) >= 600):
-        return True, "stacktrace_debug", "xhigh"
-    if meta.get("has_images") and not backend_supports_multimodal and len(raw_text.strip()) < 160:
-        return True, "multimodal_blind_guard", "high"
-    if (
-        int(meta.get("char_length", 0)) >= 4500
-        and meta.get("has_code_blocks")
-        and int(meta.get("mentioned_files_count", 0)) >= 3
-    ):
-        return True, "large_multifile_code", "high"
-    return False, "", ""
+    pol = policy or load_default_policy()
+    hit, reason, effort, _rule_id = evaluate_fast_path_rules(
+        pol,
+        raw_text,
+        meta,
+        backend_supports_multimodal=backend_supports_multimodal,
+    )
+    return hit, reason, effort
 
 
 def _tail_digest(conversation_history: list[Any] | None, max_chars: int = 800) -> list[dict[str, Any]]:
@@ -186,16 +189,25 @@ def _tail_digest(conversation_history: list[Any] | None, max_chars: int = 800) -
     return digest
 
 
-def score_to_effort(score: float, effective_tier: CognitiveTier, *, trap_risk_prob: float = 0.0) -> str:
+def score_to_effort(
+    score: float,
+    effective_tier: CognitiveTier,
+    *,
+    trap_risk_prob: float = 0.0,
+    policy: RoutingPolicy | None = None,
+) -> str:
     """Map a probability-weighted 0..4 score onto Hermes's 5-rung precision effort ladder."""
-    if score >= 3.35 or (score >= 2.80 and trap_risk_prob >= 0.55):
+    pol = policy or load_default_policy()
+    if score >= pol.xhigh_score_threshold or (
+        score >= pol.xhigh_trap_score_threshold and trap_risk_prob >= pol.xhigh_trap_prob_threshold
+    ):
         effort = "xhigh"
     else:
         clamped_idx = max(0, min(len(EFFORT_LADDER) - 1, round(score)))
         effort = EFFORT_LADDER[clamped_idx]
 
     if effective_tier == "system2" and effort in ("minimal", "low"):
-        return "high" if trap_risk_prob >= 0.60 else "medium"
+        return "high" if trap_risk_prob >= pol.s2_trap_high_effort_threshold else "medium"
     if effective_tier == "system1" and effort in ("high", "xhigh"):
         return "low"
     return effort
@@ -210,8 +222,10 @@ def run_turn_triage(
     model: str = "",
     platform: str = "",
     opener_factory: Any = None,
+    policy: RoutingPolicy | None = None,
 ) -> TriageVerdict:
-    """Run Stage 1 (Triage) in a single multi-question System-1 pass with precision fast-paths."""
+    """Run Stage 1 (Triage) in a single multi-question System-1 pass with declarative policy rules."""
+    active_policy = policy if policy is not None else load_active_policy(ctx)[0]
     mode = str(ctx.get_config("mode", default="shadow") or "shadow").strip()
     backend_kind = str(ctx.get_config("backend", default="foundry_systemone") or "foundry_systemone").strip()
     max_chars = int(ctx.get_config("max_excerpt_chars", default=4000) or 4000)
@@ -261,6 +275,9 @@ def run_turn_triage(
         ctx.state.set(f"ok_streak_after_err:{session_id}", 0)
 
     user_excerpt, meta = _extract_user_state(user_message, max_chars)
+    if session_id:
+        ctx.state.set(f"last_user_excerpt:{session_id}", user_excerpt[:2000])
+        ctx.state.set(f"last_history_len:{session_id}", len(conversation_history or []))
     is_multimodal = bool(meta.get("has_images") or meta.get("attachment_types"))
     error_override = err_streak >= err_cap
     if session_id:
@@ -297,6 +314,9 @@ def run_turn_triage(
             applied_conf_threshold=conf_threshold,
             applied_trap_threshold=trap_threshold,
             explicit_escalation=bool(forced_s2),
+            policy_version=active_policy.policy_version,
+            rule_id=f"fp.{reason}",
+            task_shift_prob=1.0,
         )
 
     backend = build_decision_backend(ctx, opener_factory=opener_factory)
@@ -304,7 +324,8 @@ def run_turn_triage(
 
     # Sub-millisecond S2 fast-path in active modes for unmistakable deep-engineering payloads
     if mode != "shadow" and fast_path_enabled:
-        fp_hit, fp_reason, fp_effort = _evaluate_s2_fast_path(
+        fp_hit, fp_reason, fp_effort, fp_rule_id = evaluate_fast_path_rules(
+            active_policy,
             user_excerpt,
             meta,
             backend_supports_multimodal=backend_supports_mm and multimodal_enabled,
@@ -334,6 +355,9 @@ def run_turn_triage(
                 calibration_source=calibration_source,
                 applied_conf_threshold=conf_threshold,
                 applied_trap_threshold=trap_threshold,
+                policy_version=active_policy.policy_version,
+                rule_id=fp_rule_id,
+                task_shift_prob=1.0,
             )
 
     state_payload: dict[str, Any] = {
@@ -356,7 +380,10 @@ def run_turn_triage(
     if multimodal_enabled and backend_supports_mm and meta.get("image_refs"):
         state_payload["attachments"] = meta["image_refs"]
 
-    batch = backend.decide(state_payload, TURN_QUESTIONS)
+    active_questions = {
+        k: v for k, v in TURN_QUESTIONS.items() if k in active_policy.dimensions
+    } or TURN_QUESTIONS
+    batch = backend.decide(state_payload, active_questions)
 
     if not batch.ok:
         return TriageVerdict(
@@ -383,12 +410,16 @@ def run_turn_triage(
             applied_conf_threshold=conf_threshold,
             applied_trap_threshold=trap_threshold,
             explicit_escalation=bool(forced_s2),
+            policy_version=active_policy.policy_version,
+            rule_id="err.backend_failopen",
+            task_shift_prob=0.5,
         )
 
     tier_ans = batch.answers.get("tier")
     effort_ans = batch.answers.get("effort")
     trap_ans = batch.answers.get("trap_risk")
     plan_ans = batch.answers.get("needs_plan")
+    shift_ans = batch.answers.get("task_shift")
 
     raw_choice = tier_ans.choice if (tier_ans and tier_ans.choice in ("system1", "system2")) else "system2"
     raw_tier: CognitiveTier = "system1" if raw_choice == "system1" else "system2"
@@ -398,21 +429,25 @@ def run_turn_triage(
     )
     trap_risk_prob = float(trap_ans.noul) if (trap_ans and trap_ans.noul is not None) else 0.0
     needs_plan_prob = float(plan_ans.noul) if (plan_ans and plan_ans.noul is not None) else 0.0
+    task_shift_prob = float(shift_ans.noul) if (shift_ans and shift_ans.noul is not None) else 0.5
 
     abstained = False
     trap_blocked = False
     effective_tier: CognitiveTier = raw_tier
+    rule_id = "route.s1_fast" if raw_tier == "system1" else "route.s2_default"
 
-    # Asymmetric precision rules:
+    # Asymmetric precision rules (driven by declarative `active_policy`):
     # 1. Require high confidence (>= calibrated threshold) before lowering to System 1
     if raw_tier == "system1" and top_conf < conf_threshold:
         effective_tier = "system2"
         abstained = True
+        rule_id = "gate.conf_abstain"
 
     # 2. Hidden-trap veto: even if prompt looks short/routine, trap_risk >= threshold forces System 2
     if trap_risk_prob >= trap_threshold and effective_tier == "system1":
         effective_tier = "system2"
         trap_blocked = True
+        rule_id = "gate.trap_veto"
 
     # 3. Multimodal blind guard: if turn includes images and the responding decision backend
     #    cannot inspect images (including after failover to a text-only fallback), never
@@ -421,18 +456,26 @@ def run_turn_triage(
     if meta.get("has_images") and not (effective_mm and multimodal_enabled) and effective_tier == "system1":
         effective_tier = "system2"
         trap_blocked = True
+        rule_id = "gate.multimodal_blind_veto"
 
     # 4. Effort score floor
-    if effort_score >= 1.85 and effective_tier == "system1":
+    if effort_score >= active_policy.effort_floor and effective_tier == "system1":
         effective_tier = "system2"
+        rule_id = "gate.effort_floor"
 
     if error_override or forced_s2:
         effective_tier = "system2"
+        rule_id = "gate.forced_s2" if forced_s2 else "gate.err_streak"
 
     effective_effort = (
         "xhigh"
         if (error_override or forced_s2)
-        else score_to_effort(effort_score, effective_tier, trap_risk_prob=trap_risk_prob)
+        else score_to_effort(
+            effort_score,
+            effective_tier,
+            trap_risk_prob=trap_risk_prob,
+            policy=active_policy,
+        )
     )
 
     if session_id and forced_s2:
@@ -463,6 +506,9 @@ def run_turn_triage(
         applied_conf_threshold=conf_threshold,
         applied_trap_threshold=trap_threshold,
         explicit_escalation=bool(forced_s2),
+        policy_version=active_policy.policy_version,
+        rule_id=rule_id,
+        task_shift_prob=task_shift_prob,
     )
 
 

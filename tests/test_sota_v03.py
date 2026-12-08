@@ -385,8 +385,8 @@ def test_same_model_secondary_failover_and_parallel_local_logits(pkg):
     batch = local.decide({"msg": "test"}, pkg.triage.TURN_QUESTIONS)
     elapsed = time.perf_counter() - t0
     assert batch.ok
-    assert len(batch.answers) == 4
-    # 4 x 60ms in series would take >= 240ms; parallel runs in ~60-140ms
+    assert len(batch.answers) == len(pkg.triage.TURN_QUESTIONS)
+    # 5 x 60ms in series would take >= 300ms; parallel runs in ~60-150ms
     assert elapsed < 0.22
 
 

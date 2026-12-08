@@ -39,6 +39,7 @@ def main() -> int:
             if name.startswith("test_"):
                 os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="trismegistus_fn_")
                 pkg.backends.clear_backend_caches()
+                pkg.clear_health_tracker()
                 fn(pkg)
                 passed += 1
                 print(f"✓ {test_file.name}::{name}")

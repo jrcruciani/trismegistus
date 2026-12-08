@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "policy_version": "1.0.0",
+  "dimensions": [
+    "tier",
+    "effort",
+    "trap_risk",
+    "needs_plan",
+    "task_shift"
+  ],
+  "fast_path_rules": [
+    {
+      "rule_id": "fp.multi_hunk_diff",
+      "kind": "multi_hunk_diff",
+      "min_diff_hunks": 3,
+      "effort": "high"
+    },
+    {
+      "rule_id": "fp.stacktrace_debug",
+      "kind": "stacktrace_debug",
+      "min_chars_without_code": 600,
+      "effort": "xhigh"
+    },
+    {
+      "rule_id": "fp.multimodal_blind_guard",
+      "kind": "multimodal_blind_guard",
+      "max_text_chars": 160,
+      "effort": "high"
+    },
+    {
+      "rule_id": "fp.large_multifile_code",
+      "kind": "large_multifile_code",
+      "min_chars": 4500,
+      "min_mentioned_files": 3,
+      "effort": "high"
+    }
+  ],
+  "triage_gates": {
+    "effort_floor": 1.85,
+    "xhigh_score_threshold": 3.35,
+    "xhigh_trap_score_threshold": 2.8,
+    "xhigh_trap_prob_threshold": 0.55,
+    "s2_trap_high_effort_threshold": 0.6,
+    "plan_note_threshold": 0.85
+  },
+  "step_pacing": {
+    "dense_read_chars": 6000
+  },
+  "warm_cache": {
+    "task_shift_hold_threshold": 0.35,
+    "task_shift_mid_context_min_tokens": 12000
+  },
+  "critique_gate": {
+    "min_changed_files": 2,
+    "min_recorded_steps": 3,
+    "min_needs_plan_prob": 0.75,
+    "max_diff_bytes": 12000
+  }
+}

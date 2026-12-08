@@ -10,9 +10,12 @@ import threading
 import time
 from typing import Any
 
+from ._version import __version__
 from .calibration import load_calibration_profile
 from .compat import open_plugin_db, read_secret, redact_text
 from .contracts import TriageVerdict
+from .health import get_health_tracker
+from .policy import load_active_policy
 
 FOUNDRY_PRICE_PER_1M_INPUT_USD = 0.042
 
@@ -51,6 +54,14 @@ CREATE TABLE IF NOT EXISTS trismegistus_decisions (
     fast_pathed INTEGER DEFAULT 0,
     turn_outcome TEXT DEFAULT 'clean',
     calibration_source TEXT DEFAULT 'config',
+    policy_version TEXT DEFAULT '',
+    rule_id TEXT DEFAULT '',
+    task_shift_prob REAL DEFAULT 0.5,
+    skipped_model TEXT DEFAULT '',
+    fallback_reason TEXT DEFAULT '',
+    critique_verdict TEXT DEFAULT '',
+    critique_model TEXT DEFAULT '',
+    critique_latency_ms REAL DEFAULT 0,
     error TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_trismegistus_ts ON trismegistus_decisions(ts DESC);
@@ -68,6 +79,14 @@ _MIGRATIONS = (
     "ALTER TABLE trismegistus_decisions ADD COLUMN fast_pathed INTEGER DEFAULT 0",
     "ALTER TABLE trismegistus_decisions ADD COLUMN turn_outcome TEXT DEFAULT 'clean'",
     "ALTER TABLE trismegistus_decisions ADD COLUMN calibration_source TEXT DEFAULT 'config'",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN policy_version TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN rule_id TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN task_shift_prob REAL DEFAULT 0.5",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN skipped_model TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN fallback_reason TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN critique_verdict TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN critique_model TEXT DEFAULT ''",
+    "ALTER TABLE trismegistus_decisions ADD COLUMN critique_latency_ms REAL DEFAULT 0",
 )
 
 _db_lock = threading.Lock()
@@ -150,8 +169,12 @@ def record_turn_completion(
                     applied_model, applied_effort, provider_duration_ms,
                     provider_input_tokens, provider_output_tokens,
                     cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                    fast_pathed, turn_outcome, calibration_source, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fast_pathed, turn_outcome, calibration_source,
+                    policy_version, rule_id, task_shift_prob,
+                    skipped_model, fallback_reason,
+                    critique_verdict, critique_model, critique_latency_ms,
+                    error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
@@ -186,6 +209,14 @@ def record_turn_completion(
                     int(verdict.fast_pathed),
                     str(verdict.turn_outcome or "clean"),
                     str(verdict.calibration_source or "config"),
+                    str(verdict.policy_version or ""),
+                    str(verdict.rule_id or ""),
+                    float(verdict.task_shift_prob),
+                    str(verdict.skipped_model or ""),
+                    str(verdict.fallback_reason or ""),
+                    str(verdict.critique_verdict or ""),
+                    str(verdict.critique_model or ""),
+                    float(verdict.critique_latency_ms or 0.0),
                     step_error,
                 ),
             )
@@ -206,6 +237,39 @@ def record_turn_outcome(turn_id: str, outcome: str) -> None:
             conn.execute(
                 "UPDATE trismegistus_decisions SET turn_outcome = ? WHERE turn_id = ?",
                 (str(outcome or "clean"), tid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def record_critique_result(
+    turn_id: str,
+    *,
+    critique_verdict: str,
+    critique_model: str = "",
+    critique_latency_ms: float = 0.0,
+) -> None:
+    """Persist cross-family critique telemetry onto a turn in `ledger.db`."""
+    tid = str(turn_id or "").strip()
+    if not tid:
+        return
+    with _db_lock:
+        conn = open_plugin_db("trismegistus", "ledger.db")
+        try:
+            _ensure_schema(conn)
+            conn.execute(
+                """
+                UPDATE trismegistus_decisions
+                SET critique_verdict = ?, critique_model = ?, critique_latency_ms = ?
+                WHERE turn_id = ?
+                """,
+                (
+                    str(critique_verdict or ""),
+                    str(critique_model or ""),
+                    float(critique_latency_ms or 0.0),
+                    tid,
+                ),
             )
             conn.commit()
         finally:
@@ -264,9 +328,9 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
     # (additive accounting, e.g. Anthropic / mai-code-2 where `cache_read_tokens > provider_input_tokens`).
     additive_cache_models: set[str] = set()
     for r in rows:
-        r_model = str(r[20] or "").strip().lower()
-        r_pin = int(r[23] or 0)
-        r_cread = int(r[25] or 0)
+        r_model = str(r[21] or "").strip().lower()
+        r_pin = int(r[24] or 0)
+        r_cread = int(r[26] or 0)
         if r_cread > r_pin and r_model:
             additive_cache_models.add(r_model)
 
@@ -301,6 +365,7 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
             eeffort,
             conf,
             abst,
+            err_ov,
             trap_p,
             trap_b,
             paced,
@@ -318,6 +383,14 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
             fast_p,
             outcome,
             cal_src,
+            pol_ver,
+            rule_id,
+            t_shift,
+            skip_mod,
+            fb_reason,
+            crit_v,
+            crit_m,
+            crit_ms,
             err,
         ) = r
         step_flags["step_paced"] += int(bool(paced))
@@ -348,8 +421,16 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
                 t_entry["steps"] += 1
                 t_entry["step_paced"] = t_entry["step_paced"] or bool(paced)
                 t_entry["wire_guarded"] = t_entry["wire_guarded"] or bool(wguard)
+                t_entry["error_streak_override"] = t_entry["error_streak_override"] or bool(err_ov)
                 if outcome and str(outcome) != "clean":
                     t_entry["turn_outcome"] = str(outcome)
+                if skip_mod and not t_entry["skipped_model"]:
+                    t_entry["skipped_model"] = str(skip_mod)
+                    t_entry["fallback_reason"] = str(fb_reason or "")
+                if crit_v and not t_entry["critique_verdict"]:
+                    t_entry["critique_verdict"] = str(crit_v)
+                    t_entry["critique_model"] = str(crit_m or "")
+                    t_entry["critique_latency_ms"] = float(crit_ms or 0.0)
                 continue
             if s_idx > 1:
                 continue
@@ -370,6 +451,7 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
                     "effective_effort": str(eeffort or ""),
                     "confidence": float(conf or 0.0),
                     "abstained": bool(abst),
+                    "error_streak_override": bool(err_ov),
                     "trap_risk_prob": float(trap_p or 0.0),
                     "trap_blocked": bool(trap_b),
                     "step_paced": bool(paced),
@@ -377,6 +459,14 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
                     "fast_pathed": bool(fast_p),
                     "turn_outcome": str(outcome or "clean"),
                     "calibration_source": str(cal_src or "config"),
+                    "policy_version": str(pol_ver or ""),
+                    "rule_id": str(rule_id or ""),
+                    "task_shift_prob": float(t_shift if t_shift is not None else 0.5),
+                    "skipped_model": str(skip_mod or ""),
+                    "fallback_reason": str(fb_reason or ""),
+                    "critique_verdict": str(crit_v or ""),
+                    "critique_model": str(crit_m or ""),
+                    "critique_latency_ms": float(crit_ms or 0.0),
                     "decision_latency_ms": float(lat_ms or 0.0),
                     "decision_input_tokens": int(in_tok or 0),
                     "applied_model": str(amodel or ""),
@@ -426,6 +516,7 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
                 "effective_effort": str(eeffort or ""),
                 "confidence": float(conf or 0.0),
                 "abstained": bool(abst),
+                "error_streak_override": bool(err_ov),
                 "trap_risk_prob": float(trap_p or 0.0),
                 "trap_blocked": bool(trap_b),
                 "step_paced": bool(paced),
@@ -433,6 +524,14 @@ def _deduplicate_turns_from_rows(rows: list[tuple[Any, ...]]) -> tuple[list[dict
                 "fast_pathed": bool(fast_p),
                 "turn_outcome": str(outcome or "clean"),
                 "calibration_source": str(cal_src or "config"),
+                "policy_version": str(pol_ver or ""),
+                "rule_id": str(rule_id or ""),
+                "task_shift_prob": float(t_shift if t_shift is not None else 0.5),
+                "skipped_model": str(skip_mod or ""),
+                "fallback_reason": str(fb_reason or ""),
+                "critique_verdict": str(crit_v or ""),
+                "critique_model": str(crit_m or ""),
+                "critique_latency_ms": float(crit_ms or 0.0),
                 "decision_latency_ms": float(lat_ms or 0.0),
                 "decision_input_tokens": int(in_tok or 0),
                 "applied_model": str(amodel or ""),
@@ -488,6 +587,16 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
                 "fast_pathed": 0,
                 "outcomes_by_type": {},
                 "false_s1_signals": 0,
+                "rules_by_id": {},
+                "skipped_models": {},
+                "fallbacks_by_reason": {},
+                "critiques_by_verdict": {},
+                "underprovisioning": {
+                    "false_s1_signals": 0,
+                    "error_streak_overrides": 0,
+                    "critique_blocking": 0,
+                    "by_rule_id": {},
+                },
                 "avg_triage_ms": 0.0,
                 "p50_triage_ms": 0.0,
                 "p95_triage_ms": 0.0,
@@ -503,6 +612,7 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
             }
         turn_expr = "turn_id" if "turn_id" in cols else "''"
         step_expr = "step_index" if "step_index" in cols else "1"
+        err_ov_expr = "error_streak_override" if "error_streak_override" in cols else "0"
         trap_p_expr = "trap_risk_prob" if "trap_risk_prob" in cols else "0.0"
         trap_b_expr = "trap_blocked" if "trap_blocked" in cols else "0"
         paced_expr = "step_paced" if "step_paced" in cols else "0"
@@ -515,15 +625,27 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
         fast_expr = "fast_pathed" if "fast_pathed" in cols else "0"
         out_expr = "turn_outcome" if "turn_outcome" in cols else "'clean'"
         cal_expr = "calibration_source" if "calibration_source" in cols else "'config'"
+        pol_ver_expr = "policy_version" if "policy_version" in cols else "''"
+        rule_id_expr = "rule_id" if "rule_id" in cols else "''"
+        tshift_expr = "task_shift_prob" if "task_shift_prob" in cols else "0.5"
+        skip_mod_expr = "skipped_model" if "skipped_model" in cols else "''"
+        fb_reason_expr = "fallback_reason" if "fallback_reason" in cols else "''"
+        crit_v_expr = "critique_verdict" if "critique_verdict" in cols else "''"
+        crit_m_expr = "critique_model" if "critique_model" in cols else "''"
+        crit_ms_expr = "critique_latency_ms" if "critique_latency_ms" in cols else "0.0"
 
         cur = conn.execute(
             f"""
             SELECT id, ts, session_id, {turn_expr}, {step_expr}, mode, backend, decision_model,
                    raw_tier, effective_tier, effort_score, effective_effort, confidence,
-                   abstained, {trap_p_expr}, {trap_b_expr}, {paced_expr}, wire_guarded,
+                   abstained, {err_ov_expr}, {trap_p_expr}, {trap_b_expr}, {paced_expr}, wire_guarded,
                    decision_latency_ms, decision_input_tokens, applied_model, applied_effort,
                    {pdur_expr}, {pin_expr}, {pout_expr}, {cread_expr}, {cwrite_expr}, {rtok_expr},
-                   {fast_expr}, {out_expr}, {cal_expr}, error
+                   {fast_expr}, {out_expr}, {cal_expr},
+                   {pol_ver_expr}, {rule_id_expr}, {tshift_expr},
+                   {skip_mod_expr}, {fb_reason_expr},
+                   {crit_v_expr}, {crit_m_expr}, {crit_ms_expr},
+                   error
             FROM trismegistus_decisions
             ORDER BY id ASC
             """
@@ -536,6 +658,20 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
     total_turns = len(turns)
     turn_err_counts = Counter(t["error_category"] for t in turns)
     outcome_counts = Counter(t["turn_outcome"] for t in turns)
+    rules_by_id = Counter(t["rule_id"] for t in turns if t.get("rule_id"))
+    skipped_models = Counter(t["skipped_model"] for t in turns if t.get("skipped_model"))
+    fallbacks_by_reason = Counter(t["fallback_reason"] for t in turns if t.get("fallback_reason"))
+    critiques_by_verdict = Counter(t["critique_verdict"] for t in turns if t.get("critique_verdict"))
+    underprov_by_rule: Counter[str] = Counter()
+    err_streak_ov_count = 0
+    for t in turns:
+        is_false_s1 = str(t.get("turn_outcome") or "").startswith("false_s1_")
+        is_err_ov = bool(t.get("error_streak_override"))
+        is_crit_block = str(t.get("critique_verdict") or "") == "revise_blocking"
+        if is_err_ov:
+            err_streak_ov_count += 1
+        if is_false_s1 or is_err_ov or is_crit_block:
+            underprov_by_rule[t.get("rule_id") or "(unlabeled)"] += 1
     ok_turns = [t for t in turns if t["error_category"] == "ok"]
     ok_lats = sorted(t["decision_latency_ms"] for t in ok_turns if t["decision_latency_ms"] > 0)
     all_lats = sorted(t["decision_latency_ms"] for t in turns if t["decision_latency_ms"] >= 0)
@@ -578,6 +714,9 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
             "wire_guarded": t["wire_guarded"],
             "fast_pathed": t["fast_pathed"],
             "turn_outcome": t["turn_outcome"],
+            "rule_id": t.get("rule_id", ""),
+            "skipped_model": t.get("skipped_model", ""),
+            "critique_verdict": t.get("critique_verdict", ""),
             "steps": t["steps"],
             "error": redact_text(t["error"][:120]) if t["error"] else "",
         }
@@ -611,6 +750,16 @@ def audit_ledger_db(db_path: str | Path | None = None, *, limit_recent: int = 5)
         "fast_pathed": fast_count,
         "outcomes_by_type": dict(outcome_counts),
         "false_s1_signals": false_s1_signals,
+        "rules_by_id": dict(rules_by_id),
+        "skipped_models": dict(skipped_models),
+        "fallbacks_by_reason": dict(fallbacks_by_reason),
+        "critiques_by_verdict": dict(critiques_by_verdict),
+        "underprovisioning": {
+            "false_s1_signals": false_s1_signals,
+            "error_streak_overrides": err_streak_ov_count,
+            "critique_blocking": critiques_by_verdict.get("revise_blocking", 0),
+            "by_rule_id": dict(underprov_by_rule),
+        },
         "avg_triage_ms": round(avg_ms, 2),
         "p50_triage_ms": round(_percentile(ok_lats or all_lats, 50.0), 2),
         "p95_triage_ms": round(_percentile(ok_lats or all_lats, 95.0), 2),
@@ -667,6 +816,48 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
         )
 
     stats = read_summary_stats(limit_recent=5)
+    active_policy, policy_warn = load_active_policy(ctx)
+
+    if sub == "policy":
+        pol_lines = [
+            f"Trismegistus v{__version__} — Active Declarative Routing Policy",
+            f"  Version: {active_policy.policy_version} (source={active_policy.source})",
+            f"  Dimensions: {', '.join(active_policy.dimensions)}",
+            f"  Fast-path rules: {', '.join(r.rule_id for r in active_policy.fast_path_rules)}",
+            (
+                f"  Gates: effort_floor={active_policy.effort_floor} | "
+                f"xhigh>={active_policy.xhigh_score_threshold} | "
+                f"task_shift_hold<{active_policy.task_shift_hold_threshold} (>={active_policy.task_shift_mid_context_min_tokens} tok)"
+            ),
+        ]
+        if policy_warn:
+            pol_lines.append(f"  Warning: {policy_warn}")
+        if stats["rules_by_id"]:
+            pol_lines.append(f"  Fired rules (ledger): {stats['rules_by_id']}")
+        pol_lines.append(f"  Under-provisioning audit: {stats['underprovisioning']}")
+        return "\n".join(pol_lines)
+
+    if sub == "health":
+        snap = get_health_tracker().snapshot()
+        h_lines = [
+            f"Trismegistus v{__version__} — Live Model Health & Fallbacks",
+            f"  Health tracker: {'on' if ctx.get_config('health_tracker_enabled', True) else 'off'}",
+            f"  Historical skipped models (ledger): {stats['skipped_models'] or 'none'}",
+            f"  Historical fallbacks by reason:     {stats['fallbacks_by_reason'] or 'none'}",
+        ]
+        if snap:
+            h_lines.append("  Tracked live circuits:")
+            for item in snap:
+                h_lines.append(
+                    f"    - {item['provider'] or '(default)'}/{item['model']}: "
+                    f"circuit={item['circuit']} rem={item['cooldown_remaining_s']}s "
+                    f"fails={item['total_failures']} ok={item['total_successes']} "
+                    f"last={item['last_category'] or 'ok'}"
+                )
+        else:
+            h_lines.append("  Tracked live circuits: none recorded in this process yet.")
+        return "\n".join(h_lines)
+
     mode = ctx.get_config("mode", default="shadow")
     fallback = ctx.get_config("fallback_backend", default="none")
     secondary_ep = ctx.get_config("secondary_systemone_endpoint", default="")
@@ -674,11 +865,14 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
     has_foundry_key = bool(read_secret("TRISMEGISTUS_FOUNDRY_API_KEY"))
 
     lines = [
-        "Trismegistus v0.3.4 — Precision & Speed Cognitive Router",
-        f"  Mode:     {mode} (step_pacing={'on' if ctx.get_config('step_pacing_enabled', True) else 'off'}, "
+        f"Trismegistus v{__version__} — Precision & Speed Cognitive Router",
+        f"  Mode:     {mode} (policy={active_policy.policy_version}, "
+        f"step_pacing={'on' if ctx.get_config('step_pacing_enabled', True) else 'off'}, "
         f"fast_path={'on' if ctx.get_config('fast_path_enabled', True) else 'off'}, "
         f"closed_loop={'on' if ctx.get_config('closed_loop_enabled', True) else 'off'}, "
-        f"verify_gate={'on' if ctx.get_config('verify_gate_enabled', True) else 'off'})",
+        f"verify_gate={'on' if ctx.get_config('verify_gate_enabled', True) else 'off'}, "
+        f"critique_gate={'on' if ctx.get_config('critique_gate_enabled', False) else 'off'}, "
+        f"health={'on' if ctx.get_config('health_tracker_enabled', True) else 'off'})",
         f"  Backend:  {backend} ({endpoint or 'not set'}) | secondary={secondary_ep or 'none'} | "
         f"fallback={fallback} | keep_alive={'on' if ctx.get_config('keep_alive_enabled', True) else 'off'}",
         f"  Foundry API Key configured: {'yes' if has_foundry_key else 'no'}",
@@ -686,7 +880,9 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
             f"  Unique turns: {stats['total']} across {stats['total_steps']} API steps "
             f"(S1: {stats['system1']}, S2: {stats['system2']}, Fast-path S2: {stats['fast_pathed']}, "
             f"Abstained->S2: {stats['abstained']}, Trap-guarded: {stats['trap_blocked']}, "
-            f"Step-paced: {stats['step_paced']}, Wire-guarded: {stats['wire_guarded']})"
+            f"Step-paced: {stats['step_paced']}, Wire-guarded: {stats['wire_guarded']}, "
+            f"Health-skips: {sum(stats['skipped_models'].values())}, "
+            f"Critiques: {sum(stats['critiques_by_verdict'].values())})"
         ),
     ]
     if stats["total"] > 0:
@@ -705,10 +901,13 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
 
     if sub == "outcomes":
         lines.append(f"  Closed-loop outcomes: {stats['outcomes_by_type']}")
+        lines.append(f"  Under-provisioning:   {stats['underprovisioning']}")
     elif sub in ("last", "stats") and stats["recent"]:
         lines.append("  Recent turns:")
         for item in stats["recent"]:
             flags = []
+            if item.get("rule_id"):
+                flags.append(f"rule={item['rule_id']}")
             if item["fast_pathed"]:
                 flags.append("fast_path")
             if item["abstained"]:
@@ -719,6 +918,10 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
                 flags.append("step_paced")
             if item["wire_guarded"]:
                 flags.append("wire_guard")
+            if item.get("skipped_model"):
+                flags.append(f"skip={item['skipped_model']}")
+            if item.get("critique_verdict"):
+                flags.append(f"critique={item['critique_verdict']}")
             if item["turn_outcome"] != "clean":
                 flags.append(item["turn_outcome"])
             if item.get("steps", 1) > 1:
@@ -733,7 +936,7 @@ def handle_slash_command(ctx: Any, raw_args: str, *, session_id: str = "") -> st
             )
     elif sub == "help":
         lines.append(
-            "  Commands: /trismegistus [status | stats | last | outcomes | calibrate | "
+            "  Commands: /trismegistus [status | stats | last | outcomes | policy | health | calibrate | "
             "mode <shadow|effort_only|tier_and_effort> | escalate]"
         )
 
