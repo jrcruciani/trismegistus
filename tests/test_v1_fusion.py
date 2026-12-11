@@ -105,10 +105,10 @@ def test_v100_version_single_source_of_truth_and_public_identity(pkg):
     ver_m = re.search(r'^version:\s*["\']?([^"\'\n]+)["\']?\s*$', manifest_txt, re.MULTILINE)
     auth_m = re.search(r'^author:\s*["\']?([^"\'\n]+)["\']?\s*$', manifest_txt, re.MULTILINE)
     assert ver_m is not None and auth_m is not None
-    assert pkg.__version__ == "1.0.0"
+    assert pkg.__version__ == "1.1.0"
     assert ver_m.group(1).strip() == pkg.__version__
     assert auth_m.group(1).strip() == "J.R. Cruciani"
-    assert "1.0.0" in pkg.compat.user_agent()
+    assert "1.1.0" in pkg.compat.user_agent()
 
     license_txt = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "J.R. Cruciani" in license_txt
@@ -116,13 +116,13 @@ def test_v100_version_single_source_of_truth_and_public_identity(pkg):
     ctx = _V1StubContext({"mode": "shadow"})
     status_out = pkg.ledger.handle_slash_command(ctx, "status")
     assert f"Trismegistus v{pkg.__version__}" in status_out
-    assert "policy=1.0.0" in status_out
+    assert "policy=1.1.0" in status_out
 
 
 def test_v100_declarative_policy_validation_failopen_and_rule_ids(pkg):
     """Bundled policy validates cleanly; bad custom policy fails open; triage populates `rule_id` and `policy_version`."""
     default_pol = pkg.policy.load_default_policy()
-    assert default_pol.policy_version == "1.0.0"
+    assert default_pol.policy_version == "1.1.0"
     assert "task_shift" in default_pol.dimensions
     assert len(default_pol.fast_path_rules) >= 4
 
@@ -155,7 +155,7 @@ def test_v100_declarative_policy_validation_failopen_and_rule_ids(pkg):
     stack_msg = "Fix this crash:\n```\nTraceback (most recent call last):\n  File 'a.py', line 1\nValueError: boom\n```"
     v_fp = pkg.triage.run_turn_triage(ctx_fp, session_id="s-fp", user_message=stack_msg, model="gpt-5.4")
     assert v_fp.fast_pathed is True
-    assert v_fp.policy_version == "1.0.0"
+    assert v_fp.policy_version == "1.1.0"
     assert v_fp.rule_id == "fp.stacktrace_debug"
 
     # Gate rule_id tracing (trap veto + s1 fast route + task_shift propagation)
@@ -381,7 +381,7 @@ def test_v100_health_circuit_breaker_modulation_execution_and_delegation(pkg):
     assert "claude-haiku-5.5" in health_txt
     assert "circuit=open" in health_txt
     policy_txt = pkg.ledger.handle_slash_command(ctx, "policy")
-    assert "Version: 1.0.0" in policy_txt
+    assert "Version: 1.1.0" in policy_txt
     assert "Under-provisioning audit" in policy_txt
 
 
@@ -657,3 +657,104 @@ def test_v100_legacy_v035_ledger_migration_and_readonly_audit(pkg):
     rw_report = pkg.ledger.read_summary_stats(limit_recent=5)
     assert rw_report["total"] == 2
     assert rw_report["rules_by_id"].get("route.s2_default") == 1
+
+
+def test_v110_inline_image_marker_detection_and_unforwarded_blind_guard(pkg):
+    """Inline `@image:` markers set `has_images`, ignore marker path length, and guard unforwarded local images."""
+    import unittest.mock
+
+    # 1. Local `@image:` path with short prose (<160 chars) + long cache path (>160 total chars)
+    long_cache_path = "/tmp/cache/documents/native-inputs/" + ("a" * 64) + "/upload_demo.jpeg"
+    local_img_msg = f"Focus the person walking in this photo\n@image:{long_cache_path}"
+    assert len(local_img_msg) > 160
+
+    _excerpt, meta = pkg.triage._extract_user_state(local_img_msg, 4000)
+    assert meta["has_images"] is True
+    assert meta["image_count"] == 1
+    assert meta["image_refs"] == []
+    assert meta["text_without_image_markers_len"] < 160
+
+    # Even with multimodal Foundry backend, local `@image:` cannot be forwarded -> fast-path blind guard fires!
+    ctx_fp = _V1StubContext(
+        {
+            "mode": "tier_and_effort",
+            "backend": "foundry_systemone",
+            "foundry_endpoint": "https://fake.services.ai.azure.com",
+            "fast_path_enabled": True,
+            "multimodal_triage_enabled": True,
+            "use_calibrated_thresholds": False,
+            "closed_loop_enabled": False,
+        }
+    )
+    with unittest.mock.patch.object(pkg.backends, "read_secret", return_value="fake-key"):
+        v_fp = pkg.triage.run_turn_triage(
+            ctx_fp,
+            session_id="s-inline-fp",
+            user_message=local_img_msg,
+            model="claude-opus-5.5",
+        )
+    assert v_fp.multimodal is True
+    assert v_fp.fast_pathed is True
+    assert v_fp.rule_id == "fp.multimodal_blind_guard"
+    assert v_fp.effective_tier == "system2"
+    assert v_fp.effective_effort == "high"
+    assert v_fp.trap_blocked is True
+
+    # 2. Local `@image:` with fast-path disabled -> remote backend sees has_images=True but empty image_refs -> gate vetoes S1!
+    s1_answers = {
+        "tier": {"type": "choice", "choice": "system1", "confidence": 0.96, "probabilities": {"system1": 0.96, "system2": 0.04}},
+        "effort": {"type": "score", "score": 0.4, "confidence": 0.92},
+        "trap_risk": {"type": "noul", "noul": 0.05},
+        "needs_plan": {"type": "noul", "noul": 0.05},
+        "task_shift": {"type": "noul", "noul": 0.40},
+    }
+    ctx_veto = _V1StubContext(
+        {
+            "mode": "tier_and_effort",
+            "backend": "foundry_systemone",
+            "foundry_endpoint": "https://fake.services.ai.azure.com",
+            "fast_path_enabled": False,
+            "multimodal_triage_enabled": True,
+            "use_calibrated_thresholds": False,
+            "closed_loop_enabled": False,
+        }
+    )
+    with unittest.mock.patch.object(pkg.backends, "read_secret", return_value="fake-key"):
+        v_veto = pkg.triage.run_turn_triage(
+            ctx_veto,
+            session_id="s-inline-veto",
+            user_message=local_img_msg,
+            model="claude-opus-5.5",
+            opener_factory=_mock_systemone_opener(s1_answers),
+        )
+    assert v_veto.multimodal is True
+    assert v_veto.fast_pathed is False
+    assert v_veto.effective_tier == "system2"
+    assert v_veto.trap_blocked is True
+    assert v_veto.rule_id == "gate.multimodal_blind_veto"
+
+    # 3. Safe HTTPS `@image:` IS forwarded to multimodal backend and allowed to route S1 when confident
+    https_img_msg = "Check this icon @image:https://example.org/icon.png"
+    _ex2, meta2 = pkg.triage._extract_user_state(https_img_msg, 4000)
+    assert meta2["has_images"] is True
+    assert len(meta2["image_refs"]) == 1
+    assert meta2["image_refs"][0]["image_url"]["url"] == "https://example.org/icon.png"
+
+    with unittest.mock.patch.object(pkg.backends, "read_secret", return_value="fake-key"):
+        v_https = pkg.triage.run_turn_triage(
+            ctx_fp,
+            session_id="s-inline-https",
+            user_message=https_img_msg,
+            model="claude-opus-5.5",
+            opener_factory=_mock_systemone_opener(s1_answers),
+        )
+    assert v_https.multimodal is True
+    assert v_https.fast_pathed is False
+    assert v_https.effective_tier == "system1"
+    assert v_https.rule_id == "route.s1_fast"
+
+    # 4. Non-marker strings (emails or bare `@image:`) do NOT falsely set has_images
+    _ex3, meta3 = pkg.triage._extract_user_state("Contact ops@image:service or explain @image: syntax", 4000)
+    assert meta3["has_images"] is False
+    assert meta3["image_count"] == 0
+    assert meta3["image_refs"] == []

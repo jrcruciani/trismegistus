@@ -268,7 +268,9 @@ def evaluate_fast_path_rules(
             if has_stacktrace and (has_code or char_len >= rule.min_chars_without_code):
                 return True, "stacktrace_debug", rule.effort, rule.rule_id
         elif rule.kind == "multimodal_blind_guard":
-            if has_images and not backend_supports_multimodal and len(raw_text.strip()) < rule.max_text_chars:
+            text_len = meta.get("text_without_image_markers_len")
+            effective_text_len = int(text_len) if isinstance(text_len, int) else len(raw_text.strip())
+            if has_images and not backend_supports_multimodal and effective_text_len < rule.max_text_chars:
                 return True, "multimodal_blind_guard", rule.effort, rule.rule_id
         elif rule.kind == "large_multifile_code":
             if char_len >= rule.min_chars and has_code and mentioned_files >= rule.min_mentioned_files:

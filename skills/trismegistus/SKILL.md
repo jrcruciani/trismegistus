@@ -1,10 +1,10 @@
 ---
 name: trismegistus
 description: "Use when escalating to System-2 reasoning, querying System-1 decisions, or routing subagents."
-version: "1.0.0"
+version: "1.1.0"
 ---
 
-# Trismegistus v1.0.0 — Precision & Speed Cognitive Routing
+# Trismegistus v1.1.0 — Precision & Speed Cognitive Routing
 
 Trismegistus pairs `Microsoft-Decision-1.1` on Microsoft Foundry (`0` output tokens, warm TLS Keep-Alive, multimodal + 32K context, optional same-model OpenRouter/Vercel failover) with deliberative frontier models across three stages: **Triage → Modulation → Call** (defaulting to non-mutating `shadow` mode until validated). Its sole objective is **wall-clock performance and precision** — never sacrificing correctness or warm KV-cache TTFT merely to save tokens or cost.
 

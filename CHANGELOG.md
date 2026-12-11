@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.0
+
+### Fixed
+- **Inline `@image:` Attachment Detection & Unforwarded-Image Blind Guard (`triage.py`, `policy.py`)**:
+  - `_extract_user_state()` now detects inline `@image:<path-or-url>` attachment markers emitted by desktop/CLI prompts in addition to structured multimodal content blocks (`image_url`/`image`/`input_image`), forwarding safe bounded `https://` targets while never reading local filesystem paths.
+  - `fp.multimodal_blind_guard` now measures accompanying user prose length excluding `@image:` path markers (`text_without_image_markers_len`) so long local cache paths never push short prompts past `max_text_chars`.
+  - Both `fp.multimodal_blind_guard` and `gate.multimodal_blind_veto` now treat unforwarded local images (`has_images=True` with no forwardable `image_refs`) as non-inspectable by remote decision backends, preventing blind System-1 downgrades even when `supports_multimodal=True`.
+
+### Changed
+- Bumped package, manifest, skill, and bundled policy (`policies/default_v1.json`) to `1.1.0`.
+
 ## v1.0.0
 
 ### Added

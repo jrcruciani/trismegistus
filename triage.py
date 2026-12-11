@@ -68,6 +68,10 @@ _STACKTRACE_RE = re.compile(
 )
 _DIFF_HUNK_RE = re.compile(r"(^diff --git |^@@ -\d+,\d+ \+\d+,\d+ @@)", re.MULTILINE)
 _FILE_PATH_RE = re.compile(r"(?:^|[\s`'\"(])([\w./-]+\.(?:py|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|java|rb|sql|yaml|yml|toml|json|sh))\b")
+_INLINE_IMAGE_MARKER_RE = re.compile(
+    r'(?<![A-Za-z0-9._%+-])@image:(?:"([^"\n]+)"|\'([^\'\n]+)\'|([^\s,;]+))',
+    re.IGNORECASE,
+)
 
 
 def _head_tail_excerpt(raw: str, max_chars: int) -> str:
@@ -124,7 +128,24 @@ def _extract_user_state(user_message: Any, max_chars: int) -> tuple[str, dict[st
     else:
         raw = str(user_message or "")
 
+    seen_image_urls = {
+        str((ref.get("image_url") or {}).get("url") or "")
+        for ref in image_refs
+        if isinstance(ref, dict)
+    }
+    for match in _INLINE_IMAGE_MARKER_RE.finditer(raw):
+        target = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not target:
+            continue
+        attachment_types.append("image")
+        if target.startswith("https://") and len(target) <= 2048:
+            redacted_url = redact_text(target)
+            if redacted_url not in seen_image_urls:
+                seen_image_urls.add(redacted_url)
+                image_refs.append({"type": "image_url", "image_url": {"url": redacted_url}})
+
     redacted = redact_text(_head_tail_excerpt(raw, max_chars))
+    non_image_text = _INLINE_IMAGE_MARKER_RE.sub("", raw).strip()
     has_stacktrace = bool(_STACKTRACE_RE.search(raw))
     diff_hunks = len(_DIFF_HUNK_RE.findall(raw))
     has_code_blocks = "```" in raw
@@ -132,6 +153,7 @@ def _extract_user_state(user_message: Any, max_chars: int) -> tuple[str, dict[st
 
     meta: dict[str, Any] = {
         "char_length": len(raw),
+        "text_without_image_markers_len": len(non_image_text),
         "has_images": "image" in attachment_types,
         "image_count": attachment_types.count("image"),
         "attachment_types": sorted(set(attachment_types)),
@@ -321,6 +343,12 @@ def run_turn_triage(
 
     backend = build_decision_backend(ctx, opener_factory=opener_factory)
     backend_supports_mm = bool(getattr(backend, "supports_multimodal", False))
+    has_forwardable_images = bool(meta.get("image_refs"))
+    backend_can_inspect_images = (
+        backend_supports_mm
+        and multimodal_enabled
+        and (not meta.get("has_images") or has_forwardable_images)
+    )
 
     # Sub-millisecond S2 fast-path in active modes for unmistakable deep-engineering payloads
     if mode != "shadow" and fast_path_enabled:
@@ -328,7 +356,7 @@ def run_turn_triage(
             active_policy,
             user_excerpt,
             meta,
-            backend_supports_multimodal=backend_supports_mm and multimodal_enabled,
+            backend_supports_multimodal=backend_can_inspect_images,
         )
         if fp_hit:
             return TriageVerdict(
@@ -450,9 +478,11 @@ def run_turn_triage(
         rule_id = "gate.trap_veto"
 
     # 3. Multimodal blind guard: if turn includes images and the responding decision backend
-    #    cannot inspect images (including after failover to a text-only fallback), never
-    #    downgrade blindly to System 1!
-    effective_mm = bool(getattr(batch, "supports_multimodal", backend_supports_mm))
+    #    cannot inspect images (including after failover to a text-only fallback, or when an
+    #    inline local `@image:/path` cannot be forwarded over HTTPS), never blindly downgrade to System 1.
+    effective_mm = bool(getattr(batch, "supports_multimodal", backend_supports_mm)) and (
+        not meta.get("has_images") or has_forwardable_images
+    )
     if meta.get("has_images") and not (effective_mm and multimodal_enabled) and effective_tier == "system1":
         effective_tier = "system2"
         trap_blocked = True

@@ -1,4 +1,4 @@
-# Trismegistus (`v1.0.0`)
+# Trismegistus (`v1.1.0`)
 
 **Precision & speed System-1 / System-2 cognitive router for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** (`Triage → Modulation → Call`).
 
@@ -29,12 +29,12 @@ pre_llm_call / pre_tool_call              llm_request middleware                
 
 ---
 
-## Key Capabilities & Resilience (`v1.0.0`)
+## Key Capabilities & Resilience (`v1.1.0`)
 
 1. **Zero-Generation Multimodal Triage + Versioned Declarative Policies (`policy.py` / `policies/default_v1.json` / `triage.py`)**:
    - `Microsoft-Decision-1.1` evaluates **five orthogonal questions in a single forward pass** (`tier`, `effort`, `trap_risk`, `needs_plan`, `task_shift`) with `0` generated tokens (`$0.042 / 1M` input tokens).
    - Fast-path rules, precision gates, effort ladder thresholds, warm-cache continuity cutoffs, and critique-gate triggers live in validated JSON data (`policies/default_v1.json`, overridable via `policy_path` or `<HERMES_HOME>/plugin-data/trismegistus/policy.json` with fail-open to the bundled default). Every decision records `(policy_version, rule_id)` in `ledger.db` and supports `--policy` replay in `benchmarks/run_heldout.py`.
-   - Preserves **Head + Tail** (60% start + 40% end, default `4000` chars) plus structural signals (`has_images`, `has_stacktrace`, `has_diff`, `has_code_blocks`), forwards bounded image attachments to multimodal Decision-1.1 backends, and vetoes blind S1 downgrades on text-only backends.
+   - Preserves **Head + Tail** (60% start + 40% end, default `4000` chars) plus structural signals (`has_images`, `has_stacktrace`, `has_diff`, `has_code_blocks`), detects both structured multimodal content blocks and inline `@image:` desktop/CLI attachment markers, forwards bounded HTTPS/data image attachments to multimodal Decision-1.1 backends, and vetoes blind S1 downgrades whenever the decision backend cannot inspect the image (text-only backends or unforwarded local `@image:` paths).
    - Supports **same-model failover** (`secondary_systemone_endpoint`: `'openrouter'`, `'vercel'`, or secondary Foundry URL) on `429`/`401`/timeout without losing probability calibration.
    - `LocalLogitsBackend` evaluates all questions **concurrently** (`ThreadPoolExecutor`) under a single global wall-clock deadline.
 2. **Sub-Millisecond S2 Fast-Path, Warm-Cache + `task_shift` Continuity, Health Circuit-Breaker & Recovery Decay (`modulation.py` / `health.py`)**:
