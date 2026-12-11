@@ -735,7 +735,7 @@ class LocalLogitsBackend:
                     last_err = err
         else:
             # Run independent single-token logprob questions concurrently under one wall-clock deadline.
-            with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+            with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
                 future_map = {}
                 for q_name, q_spec in items:
                     rem = max(0.15, deadline - time.perf_counter())

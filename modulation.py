@@ -16,6 +16,8 @@ from .copilot_lanes import (
     normalize_copilot_model,
     preserves_cache_on_effort_change,
 )
+from .health import ModelHealthTracker, classify_execution_error, get_health_tracker
+from .policy import load_active_policy
 from .providers_adapter import EFFORT_ORDER, get_provider_adapter
 
 logger = logging.getLogger("plugins.trismegistus")
@@ -75,6 +77,7 @@ def _pace_effort_for_step(
     last_read_chars: int = 0,
     last_read_complex: bool = False,
     cache_safe: bool = True,
+    dense_read_chars: int = 6000,
 ) -> tuple[str, bool]:
     """Precision-first Dynamic Intra-Turn Step Pacing:
 
@@ -84,7 +87,7 @@ def _pace_effort_for_step(
       pace down (`xhigh` -> `medium`, `high`/`medium` -> `low`) to cut 5-12s of redundant hidden
       thinking per scout call while keeping the exact same model and warm KV cache.
     - Synthesis / dense-read protection: once `read_streak > max_paced_reads`, or the last read
-      returned a large/complex block (`>= 6000` chars or embedded error/stacktrace), restore full
+      returned a large/complex block (`>= dense_read_chars` chars or embedded error/stacktrace), restore full
       `base_effort` BEFORE the synthesis/patch step so root-cause diagnosis is never degraded.
     - Prompt-cache protection: when `cache_safe=False` (e.g. Claude, where effort changes alter the
       rendered prefix and can invalidate cache breakpoints), keep `base_effort` stable for lower TTFT.
@@ -95,7 +98,7 @@ def _pace_effort_for_step(
         return base_effort, False
     if read_streak > max(1, int(max_paced_reads)):
         return base_effort, False
-    if last_read_complex or last_read_chars >= 6000:
+    if last_read_complex or last_read_chars >= max(500, int(dense_read_chars)):
         return base_effort, False
     if base_effort in ("xhigh", "max"):
         return "medium", True
@@ -120,6 +123,7 @@ def modulate_llm_request(
     if verdict is None:
         return None
 
+    active_policy = load_active_policy(ctx)[0]
     mode = str(ctx.get_config("mode", default="shadow") or "shadow").strip()
     sticky_s2 = bool(ctx.get_config("sticky_system2_within_turn", default=True))
     step_pacing = bool(ctx.get_config("step_pacing_enabled", default=True))
@@ -130,6 +134,7 @@ def modulate_llm_request(
     warm_cache_ttl_s = max(0.0, float(ctx.get_config("warm_cache_ttl_seconds", default=270.0) or 0.0))
     warm_cache_min_tokens = max(0, int(ctx.get_config("warm_cache_min_tokens", default=24000) or 0))
     xhigh_recovery_successes = max(0, int(ctx.get_config("xhigh_recovery_successes", default=2) or 0))
+    health_enabled = bool(ctx.get_config("health_tracker_enabled", default=True))
 
     err_streak = int(ctx.state.get(f"err_streak:{session_id}", default=0) or 0) if session_id else 0
     forced_s2 = bool(ctx.state.get(f"force_s2:{session_id}", default=False)) if session_id else False
@@ -207,6 +212,7 @@ def modulate_llm_request(
             last_read_chars=last_read_chars,
             last_read_complex=last_read_complex,
             cache_safe=cache_safe,
+            dense_read_chars=active_policy.dense_read_chars,
         )
         verdict.step_paced = paced
 
@@ -239,7 +245,9 @@ def modulate_llm_request(
 
     # Warm-cache hysteresis (turn entry only): preserve warm KV-cache on large contexts for faster TTFT
     # without ever blocking upward precision escalations or trapping sessions in slow xhigh.
+    # Also honors `task_shift` continuity on mid-size warm sessions ("switch only when it pays").
     warm_cache_active = False
+    warm_cache_reason = "warm_cache_hold(model)"
     last_applied_model = ""
     last_applied_effort = ""
     if warm_cache_hysteresis and session_id and api_call_count <= 1 and warm_cache_ttl_s > 0.0:
@@ -247,8 +255,20 @@ def modulate_llm_request(
         if last_ts > 0.0 and 0.0 <= (time.time() - last_ts) <= warm_cache_ttl_s:
             last_ctx_tok = int(ctx.state.get(f"last_context_tokens:{session_id}", default=0) or 0)
             ctx_tokens = max(last_ctx_tok, _estimate_request_tokens(request))
+            history_len = int(ctx.state.get(f"last_history_len:{session_id}", default=0) or 0)
+            mid_ctx_min = min(warm_cache_min_tokens, active_policy.task_shift_mid_context_min_tokens)
+            low_task_shift = (
+                history_len > 0
+                and verdict.task_shift_prob < active_policy.task_shift_hold_threshold
+            )
             if ctx_tokens >= warm_cache_min_tokens:
                 warm_cache_active = True
+                warm_cache_reason = "warm_cache_hold(model)"
+            elif ctx_tokens >= mid_ctx_min and low_task_shift:
+                warm_cache_active = True
+                warm_cache_reason = "warm_cache_hold(task_continuity)"
+
+            if warm_cache_active:
                 last_applied_model = str(ctx.state.get(f"last_applied_model:{session_id}", default="") or "").strip()
                 last_applied_effort = (
                     str(ctx.state.get(f"last_applied_effort:{session_id}", default="") or "").strip().lower()
@@ -274,23 +294,32 @@ def modulate_llm_request(
             )
         ):
             verdict.cache_held = True
-            guard_notes.append("warm_cache_hold(model)")
+            guard_notes.append(warm_cache_reason)
         elif not has_model_cap:
             verdict.wire_guarded = True
             guard_notes.append("missing_capability(llm.model_override)")
         else:
-            safe, why = can_safely_swap_model(
-                provider=active_provider,
-                api_mode=effective_wire,
-                current_model=current_model,
-                candidate_model=candidate_model,
-                request=request,
-            )
-            if safe:
-                chosen_model = candidate_model
+            health_ok = True
+            health_why = "ok"
+            if health_enabled:
+                health_ok, health_why = get_health_tracker().is_healthy(active_provider, candidate_model)
+            if not health_ok:
+                verdict.skipped_model = candidate_model
+                verdict.fallback_reason = health_why
+                guard_notes.append(f"health_skip({candidate_model}:{health_why})")
             else:
-                verdict.wire_guarded = True
-                guard_notes.append(why)
+                safe, why = can_safely_swap_model(
+                    provider=active_provider,
+                    api_mode=effective_wire,
+                    current_model=current_model,
+                    candidate_model=candidate_model,
+                    request=request,
+                )
+                if safe:
+                    chosen_model = candidate_model
+                else:
+                    verdict.wire_guarded = True
+                    guard_notes.append(why)
 
     if (
         warm_cache_active
@@ -336,23 +365,35 @@ def execute_with_failopen(
     request: dict[str, Any],
     original_request: dict[str, Any] | None,
     next_call: Any,
+    provider: str = "",
+    verdict: TriageVerdict | None = None,
+    health_tracker: ModelHealthTracker | None = None,
+    health_enabled: bool = True,
 ) -> Any:
-    """Stage 3 (`llm_execution` middleware): execute call and fail-open to original model if rejected."""
-    orig_model = (original_request or {}).get("model")
-    req_model = request.get("model")
+    """Stage 3 (`llm_execution` middleware): execute call, track live model health, and fail-open."""
+    orig_model = str((original_request or {}).get("model") or "").strip()
+    req_model = str(request.get("model") or "").strip()
     swapped_model = bool(orig_model and req_model and orig_model != req_model)
+    tracker = (health_tracker or get_health_tracker()) if health_enabled else None
 
     started = time.perf_counter()
     try:
-        return next_call(request)
+        res = next_call(request)
+        if tracker is not None and req_model:
+            tracker.record_success(provider, req_model)
+        return res
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        msg = str(exc).lower()
-        entitlement_err = status in (400, 403, 404, 422) or any(
-            tok in msg for tok in ("model_not_supported", "model_not_found", "unsupported model", "does not exist")
-        )
-        if swapped_model and original_request and entitlement_err:
+        category = classify_execution_error(exc)
+        if tracker is not None and req_model and category in ("entitlement", "rate_limit", "server_error", "timeout"):
+            tracker.record_failure(provider, req_model, category=category, error=str(exc))
+
+        recoverable_swap_err = category in ("entitlement", "rate_limit", "server_error", "timeout")
+        if swapped_model and original_request and recoverable_swap_err:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if verdict is not None:
+                verdict.skipped_model = req_model
+                verdict.fallback_reason = f"failopen:{category}"
+                verdict.applied_model = orig_model
             logger.warning(
                 "Trismegistus model %r rejected after %.0fms (%s); failing open to session model %r",
                 req_model,
@@ -360,5 +401,8 @@ def execute_with_failopen(
                 exc,
                 orig_model,
             )
-            return next_call(dict(original_request))
+            fallback_res = next_call(dict(original_request))
+            if tracker is not None and orig_model:
+                tracker.record_success(provider, orig_model)
+            return fallback_res
         raise

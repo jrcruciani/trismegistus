@@ -4,11 +4,11 @@
 # only when `manifest_version >= 2`. Omitting `manifest_version` keeps `config_schema`,
 # `capabilities`, `requires_hermes`, and `provides_middleware` fully active with zero warnings.
 name: trismegistus
-version: "0.3.5"
+version: "1.1.0"
 requires_hermes: ">=0.23.0"
 author: J.R. Cruciani
 license: MIT
-description: "Precision & speed System-1 / System-2 cognitive router (Triage -> Modulation -> Call) with Microsoft-Decision-1.1, empirical risk-aware calibration, closed-loop precision guard, multimodal & KV-cache awareness."
+description: "Precision & speed System-1 / System-2 cognitive router (Triage -> Modulation -> Call) with Microsoft-Decision-1.1, versioned declarative policies, live model health circuit-breakers, cross-family read-only critique gate, empirical risk-aware calibration, and KV-cache awareness."
 optional_env:
   - TRISMEGISTUS_FOUNDRY_API_KEY
   - TRISMEGISTUS_SECONDARY_API_KEY
@@ -263,3 +263,48 @@ config_schema:
     default: 4000
     label: "Max Redacted Excerpt Characters"
     description: "Maximum redacted head+tail prompt characters included in System-1 triage state (60% head + 40% tail)."
+  policy_path:
+    type: str
+    default: ""
+    label: "Custom Routing Policy Path (JSON)"
+    description: "Optional path to a versioned declarative routing policy JSON overriding policies/default_v1.json (validated at startup; fails open to bundled default on error)."
+  health_tracker_enabled:
+    type: bool
+    default: true
+    label: "Live Model Health Circuit-Breaker"
+    description: "Track per-model entitlement/429/5xx/timeout failures in memory and skip degraded models during cooldown instead of failing repeatedly."
+  critique_gate_enabled:
+    type: bool
+    default: false
+    label: "Cross-Family Read-Only Critique Gate (Opt-In)"
+    description: "On long, verifiable System-2 coding turns with modified files, run one bounded cross-family read-only review via ctx.llm without changing the root model or invalidating its prompt KV-cache."
+  critique_task_slot:
+    type: str
+    default: ""
+    label: "Explicit Critique Auxiliary Task Slot"
+    description: "Optional auxiliary task slot override for critique_gate; leave empty to auto-select cross-family (trismegistus_critic_openai for Claude roots, trismegistus_critic_claude for OpenAI/Gemini roots)."
+  critique_min_files:
+    type: int
+    default: 2
+    label: "Critique Gate Min Changed Files"
+    description: "Minimum modified files to qualify a System-2 coding turn for cross-family critique (also qualifies via critique_min_steps or high needs_plan)."
+  critique_min_steps:
+    type: int
+    default: 3
+    label: "Critique Gate Min Tool Steps"
+    description: "Minimum recorded API steps in a System-2 coding turn to qualify for cross-family critique."
+  critique_include_git_diff:
+    type: bool
+    default: true
+    label: "Include Redacted Git Diff in Critique"
+    description: "Attach a bounded (<=12 KB), force-redacted git diff excerpt of changed_paths when running critique_gate."
+  critique_timeout_seconds:
+    type: float
+    default: 15.0
+    label: "Critique Gate Timeout (seconds)"
+    description: "Wall-clock timeout for the read-only cross-family critic call (fails open cleanly on timeout)."
+  critique_max_tokens:
+    type: int
+    default: 1024
+    label: "Critique Gate Max Output Tokens"
+    description: "Maximum completion token budget for the cross-family critic structured JSON review."

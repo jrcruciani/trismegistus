@@ -22,6 +22,7 @@ from .copilot_lanes import (
     normalize_copilot_model,
     supported_reasoning_efforts,
 )
+from .health import get_health_tracker
 
 VALID_COGNITIVE_TIERS: tuple[str, ...] = (
     "auto",
@@ -55,6 +56,16 @@ SUBAGENT_SPECIALTY_QUESTIONS: dict[str, DecisionQuestion] = {
             ),
         },
     ),
+}
+
+
+_HEALTH_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
+    "fast_scout": ("deep_code", "architecture"),
+    "system1": ("deep_code", "architecture"),
+    "deep_code": ("architecture",),
+    "system2": ("architecture",),
+    "architecture": ("deep_code",),
+    "long_context": ("architecture", "deep_code"),
 }
 
 
@@ -187,17 +198,22 @@ class TrismegistusDelegationProvider(BaseDelegationProvider):
                 clamped = clamp_effort(desired, supported) if supported else desired
                 if clamped:
                     route_out["reasoning_effort"] = clamped
-            return route_out
+            return self._apply_health_fallback(route_out, specialty=specialty, own=own, default_provider=provider)
 
         model_id, desired_effort = self._resolve_specialty_target(specialty, own, provider)
         if not is_copilot_provider(provider):
             if not model_id:
                 return {"label": f"trismegistus:{specialty}"}
-            return {
-                "provider": provider,
-                "model": model_id,
-                "label": f"trismegistus:{specialty}",
-            }
+            return self._apply_health_fallback(
+                {
+                    "provider": provider,
+                    "model": model_id,
+                    "label": f"trismegistus:{specialty}",
+                },
+                specialty=specialty,
+                own=own,
+                default_provider=provider,
+            )
 
         route: dict[str, Any] = {
             "provider": provider,
@@ -208,4 +224,47 @@ class TrismegistusDelegationProvider(BaseDelegationProvider):
         clamped = clamp_effort(desired_effort, supported)
         if clamped:
             route["reasoning_effort"] = clamped
-        return route
+        return self._apply_health_fallback(route, specialty=specialty, own=own, default_provider=provider)
+
+    def _apply_health_fallback(
+        self,
+        route: dict[str, Any],
+        *,
+        specialty: str,
+        own: dict[str, Any],
+        default_provider: str,
+    ) -> dict[str, Any]:
+        """If the chosen specialist model is in a live health cooldown, fall back to a healthy lane."""
+        if not bool(self._ctx.get_config("health_tracker_enabled", default=True)):
+            return route
+        r_model = str(route.get("model") or "").strip()
+        r_provider = str(route.get("provider") or default_provider).strip()
+        if not r_model:
+            return route
+
+        tracker = get_health_tracker()
+        healthy, _why = tracker.is_healthy(r_provider, r_model)
+        if healthy:
+            return route
+
+        for alt_spec in _HEALTH_FALLBACK_ORDER.get(specialty, ()):
+            alt_model, alt_effort = self._resolve_specialty_target(alt_spec, own, default_provider)
+            if not alt_model or alt_model == r_model:
+                continue
+            alt_ok, _ = tracker.is_healthy(default_provider, alt_model)
+            if not alt_ok:
+                continue
+            fallback_route: dict[str, Any] = {
+                "provider": default_provider,
+                "model": alt_model,
+                "label": f"trismegistus:{specialty}:health_fallback({alt_spec})",
+            }
+            if is_copilot_provider(default_provider):
+                supported = supported_reasoning_efforts(alt_model, provider=default_provider)
+                clamped = clamp_effort(alt_effort, supported)
+                if clamped:
+                    fallback_route["reasoning_effort"] = clamped
+            return fallback_route
+
+        # All specialist candidates unhealthy -> inherit session model cleanly.
+        return {"label": f"trismegistus:{specialty}:health_fallback(session)"}

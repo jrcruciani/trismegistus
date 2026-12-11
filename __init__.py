@@ -19,12 +19,30 @@ from pathlib import Path
 import time
 from typing import Any
 
+from ._version import __version__
 from .backends import build_decision_backend
 from .compat import redact_text
 from .contracts import DecisionQuestion
+from .critique import (
+    CRITIC_TASK_CLAUDE,
+    CRITIC_TASK_GENERIC,
+    CRITIC_TASK_OPENAI,
+    DEFAULT_CRITIC_CLAUDE_MODEL,
+    DEFAULT_CRITIC_OPENAI_MODEL,
+    format_critique_nudge,
+    run_cross_family_critique,
+    should_trigger_critique,
+)
 from .delegation import TrismegistusDelegationProvider
-from .ledger import handle_slash_command, record_turn_completion, record_turn_outcome
+from .health import clear_health_tracker, get_health_tracker
+from .ledger import (
+    handle_slash_command,
+    record_critique_result,
+    record_turn_completion,
+    record_turn_outcome,
+)
 from .modulation import TurnSessionRegistry, execute_with_failopen, modulate_llm_request
+from .policy import load_active_policy
 from .triage import (
     MUTATING_TOOLS,
     READ_ONLY_SCOUT_TOOLS,
@@ -33,8 +51,6 @@ from .triage import (
     evaluate_verify_gate,
     run_turn_triage,
 )
-
-__version__ = "0.3.5"
 
 _CONSTANT_SYSTEM2_PLAN_NOTE = (
     "[Trismegistus System-2 Note: High structural complexity detected. "
@@ -251,12 +267,35 @@ def register(ctx: Any) -> None:
     """Hermes plugin entry point wiring Triage -> Modulation -> Call."""
     registry = TurnSessionRegistry()
 
-    # Auxiliary model slot for zero-config fallback (`auxiliary.trismegistus_decider`)
+    # Validate active routing policy at plugin startup (fail-open to bundled default_v1.json)
+    load_active_policy(ctx)
+
+    # Auxiliary model slots:
+    # 1. Zero-config System-1 triage fallback (`auxiliary.trismegistus_decider`)
     ctx.register_auxiliary_task(
         "trismegistus_decider",
         display_name="Trismegistus System-1 Decider",
         description="Fast model used when backend='hermes_aux' for System-1 / System-2 triage.",
         defaults={"timeout": 10},
+    )
+    # 2. Cross-family read-only critique slots (`critique_gate`)
+    ctx.register_auxiliary_task(
+        CRITIC_TASK_OPENAI,
+        display_name="Trismegistus Cross-Family Critic (OpenAI)",
+        description="Read-only OpenAI/GPT critic reviewing Claude/Gemini root coding turns without breaking root KV-cache.",
+        defaults={"model": DEFAULT_CRITIC_OPENAI_MODEL, "timeout": 15},
+    )
+    ctx.register_auxiliary_task(
+        CRITIC_TASK_CLAUDE,
+        display_name="Trismegistus Cross-Family Critic (Claude)",
+        description="Read-only Claude critic reviewing OpenAI/Gemini root coding turns without breaking root KV-cache.",
+        defaults={"model": DEFAULT_CRITIC_CLAUDE_MODEL, "timeout": 15},
+    )
+    ctx.register_auxiliary_task(
+        CRITIC_TASK_GENERIC,
+        display_name="Trismegistus Cross-Family Critic (Custom Override)",
+        description="Optional user-configured critic slot selected when `critique_task_slot` is set.",
+        defaults={"timeout": 15},
     )
 
     # Delegation backend (`delegation.backend: trismegistus`)
@@ -320,6 +359,7 @@ def register(ctx: Any) -> None:
         **kwargs: Any,
     ) -> dict[str, str] | None:
         del kwargs
+        active_policy = load_active_policy(ctx)[0]
         verdict = run_turn_triage(
             ctx,
             session_id=session_id,
@@ -327,11 +367,16 @@ def register(ctx: Any) -> None:
             conversation_history=conversation_history,
             model=model,
             platform=platform,
+            policy=active_policy,
         )
         registry.put(session_id, verdict)
 
         mode = str(ctx.get_config("mode", default="shadow") or "shadow").strip()
-        if mode != "shadow" and verdict.effective_tier == "system2" and verdict.needs_plan_prob >= 0.85:
+        if (
+            mode != "shadow"
+            and verdict.effective_tier == "system2"
+            and verdict.needs_plan_prob >= active_policy.plan_note_threshold
+        ):
             # Constant string (no variable float) so prompt prefix caches stay warm across turns.
             return {"context": _CONSTANT_SYSTEM2_PLAN_NOTE}
         return None
@@ -423,36 +468,77 @@ def register(ctx: Any) -> None:
         final_response: str = "",
         changed_paths: list[str] | None = None,
         session_id: str = "",
+        model: str = "",
         **kwargs: Any,
     ) -> dict[str, str] | None:
         del kwargs
-        if attempt > 0 or not coding or not changed_paths:
-            return None
-        if not bool(ctx.get_config("verify_gate_enabled", default=True)):
+        if not coding or not changed_paths:
             return None
         if str(ctx.get_config("mode", default="shadow")) == "shadow":
             return None
-        verified_p, _ms, _err = evaluate_verify_gate(
-            ctx,
-            changed_paths=changed_paths,
-            final_response=final_response,
-        )
-        if verified_p < 0.35:
-            if session_id:
-                verdict = registry.get(session_id)
+
+        verdict = registry.get(session_id) if session_id else None
+
+        # Step 1: Fast System-1 evidence check (one-shot on attempt == 0)
+        if attempt == 0 and bool(ctx.get_config("verify_gate_enabled", default=True)):
+            verified_p, _ms, _err = evaluate_verify_gate(
+                ctx,
+                changed_paths=changed_paths,
+                final_response=final_response,
+            )
+            if verified_p < 0.35:
                 if verdict is not None and verdict.initial_effective_tier == "system1" and verdict.turn_outcome == "clean":
                     verdict.turn_outcome = "false_s1_verify_failed"
                     try:
                         record_turn_outcome(verdict.turn_id, verdict.turn_outcome)
                     except Exception:
                         pass
-            return {
-                "action": "continue",
-                "message": (
-                    "Trismegistus Verify Gate: Code files were modified, but your response lacks "
-                    "concrete verification output. Run the relevant tests or syntax check before finishing."
-                ),
-            }
+                return {
+                    "action": "continue",
+                    "message": (
+                        "Trismegistus Verify Gate: Code files were modified, but your response lacks "
+                        "concrete verification output. Run the relevant tests or syntax check before finishing."
+                    ),
+                }
+
+        # Step 2: Optional cross-family read-only critique (long, verifiable S2 coding turns; one-shot)
+        active_policy = load_active_policy(ctx)[0]
+        should_critique, _why = should_trigger_critique(
+            ctx,
+            verdict,
+            coding=coding,
+            changed_paths=changed_paths,
+            policy=active_policy,
+        )
+        if should_critique and verdict is not None:
+            root_model = str(verdict.applied_model or model or "").strip()
+            user_excerpt = str(ctx.state.get(f"last_user_excerpt:{session_id}", default="") or "") if session_id else ""
+            outcome = run_cross_family_critique(
+                ctx,
+                verdict,
+                root_model=root_model,
+                changed_paths=changed_paths,
+                final_response=final_response,
+                user_excerpt=user_excerpt,
+                policy=active_policy,
+            )
+            verdict.critique_verdict = outcome.verdict
+            verdict.critique_model = outcome.critic_model
+            verdict.critique_latency_ms = outcome.latency_ms
+            try:
+                record_critique_result(
+                    verdict.turn_id,
+                    critique_verdict=outcome.verdict,
+                    critique_model=outcome.critic_model,
+                    critique_latency_ms=outcome.latency_ms,
+                )
+            except Exception:
+                pass
+            if outcome.should_continue:
+                return {
+                    "action": "continue",
+                    "message": format_critique_nudge(outcome),
+                }
         return None
 
     # Stage 2: Modulation middleware
@@ -482,13 +568,20 @@ def register(ctx: Any) -> None:
         request: dict[str, Any],
         original_request: dict[str, Any] | None = None,
         next_call: Any = None,
+        session_id: str = "",
+        provider: str = "",
         **kwargs: Any,
     ) -> Any:
         del kwargs
+        verdict = registry.get(session_id) if session_id else None
+        health_enabled = bool(ctx.get_config("health_tracker_enabled", default=True))
         return execute_with_failopen(
             request=request,
             original_request=original_request,
             next_call=next_call,
+            provider=provider,
+            verdict=verdict,
+            health_enabled=health_enabled,
         )
 
     def on_post_api_request(
@@ -541,5 +634,5 @@ def register(ctx: Any) -> None:
             ctx, raw_args, session_id=session_id
         ),
         description="Inspect or switch Trismegistus System-1 / System-2 cognitive routing",
-        args_hint="[status|stats|last|outcomes|calibrate|mode <shadow|effort_only|tier_and_effort>|escalate]",
+        args_hint="[status|stats|last|outcomes|policy|health|calibrate|mode <shadow|effort_only|tier_and_effort>|escalate]",
     )
